@@ -447,9 +447,33 @@ function noticeHtml(c: NoticeContent): string {
   ].join("\n");
 }
 
+/** Tells a transfer's owner that people with the link added files. */
+export function buildAddedNotice(input: { count: number; locale?: MailLocale }): NoticeContent {
+  const lang = mailLocale(input.locale);
+  const a = emailCopy[lang].notice.added;
+  const n = Math.max(1, input.count);
+  return {
+    lang,
+    subject: a.subject(n),
+    heading: a.heading(n),
+    paragraphs: [a.body(n), a.why],
+    // Never a link to the transfer itself: that would need its key.
+    button: { label: a.button, url: `${env.APP_URL}/dashboard` },
+    footnote: a.footnote,
+  };
+}
+
+export function sendAddedNotice(input: { to: string; count: number; locale?: MailLocale }): Promise<void> {
+  return deliverNotice(input.to, buildAddedNotice(input), "added");
+}
+
 /** Never throws: a failed notice must not fail the action that caused it. */
 export async function sendPortalNotice(notice: PortalNotice): Promise<void> {
-  const content = buildPortalNotice(notice);
+  return deliverNotice(notice.to, buildPortalNotice(notice), notice.kind);
+}
+
+async function deliverNotice(to: string, content: NoticeContent, kind: string): Promise<void> {
+  const notice = { to, kind };
   if (!isConfigured()) {
     console.log(`[email] SCW_TEM not configured, logging portal notice instead.\n  to: ${notice.to}\n  subject: ${content.subject}`);
     return;

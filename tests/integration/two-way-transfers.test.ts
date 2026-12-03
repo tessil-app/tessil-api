@@ -6,7 +6,8 @@ import { eq } from "drizzle-orm";
 import { createApp } from "../../src/app";
 import { db } from "../../src/db";
 import { transfers, users } from "../../src/db/schema";
-import { getStoredBytes } from "../../src/services/file.service";
+import { claimAddNotice, getStoredBytes, transfersOwedAddNotice } from "../../src/services/file.service";
+import { buildAddedNotice } from "../../src/services/email.service";
 import { resetRateLimits } from "../../src/services/ratelimit.service";
 import { authedRequest, createAuthedUser } from "../helpers/auth";
 import { ensureMigrations, resetDb } from "../helpers/db";
@@ -269,6 +270,72 @@ describe("removing", () => {
     expect(row.isDeleted).toBe(true);
     expect((await call(null, "GET", `/api/download/file/${added.fileId}/url`)).status).toBe(404);
     expect(await getStoredBytes(pro.user.id)).toBe(0);
+  });
+});
+
+describe("email when files are added", () => {
+  const adding = (id: string) => `/api/me/transfers/${id}/adding`;
+
+  it("is off by default and switched by the owner", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
+    await add(transferId);
+    expect(await claimAddNotice(transferId)).toBeNull();
+
+    expect((await call(pro.cookie, "PUT", adding(transferId), {})).status).toBe(400);
+    expect((await call(pro.cookie, "PUT", adding(transferId), { notify: true })).status).toBe(204);
+    const list = (await (await call(pro.cookie, "GET", "/api/me/transfers")).json()) as {
+      transfers: { notifyOnAdd: boolean; canAdd: boolean }[];
+    };
+    expect(list.transfers[0]).toMatchObject({ notifyOnAdd: true, canAdd: true });
+  });
+
+  it("announces the first at once, then waits and counts", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
+    await call(pro.cookie, "PUT", adding(transferId), { notify: true });
+
+    const first = await claimAddNotice(transferId);
+    expect(first).toMatchObject({ email: pro.user.email, count: 1 });
+    // Inside the quiet interval nothing more is sent.
+    expect(await claimAddNotice(transferId)).toBeNull();
+    expect(await transfersOwedAddNotice()).toEqual([]);
+
+    // Two more arrive; once the interval has passed the sweep owes one email for both.
+    await db
+      .update(transfers)
+      .set({ addNotifiedAt: new Date(Date.now() - 11 * 60 * 1000) })
+      .where(eq(transfers.id, transferId));
+    await add(transferId);
+    await add(transferId);
+    // The arrivals above claimed it themselves; wind back again to read the count.
+    await db
+      .update(transfers)
+      .set({ addNotifiedAt: new Date(Date.now() - 11 * 60 * 1000) })
+      .where(eq(transfers.id, transferId));
+    await db
+      .update(transfers)
+      .set({ completedAt: new Date() })
+      .where(eq(transfers.parentId, transferId));
+    expect(await transfersOwedAddNotice()).toEqual([transferId]);
+    expect((await claimAddNotice(transferId))?.count).toBe(2);
+  });
+
+  it("stops when adding is switched off", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
+    await call(pro.cookie, "PUT", adding(transferId), { notify: true });
+    await call(pro.cookie, "PUT", adding(transferId), { addToken: null });
+    expect(await claimAddNotice(transferId)).toBeNull();
+  });
+
+  it("links to the list, never to the transfer", () => {
+    for (const locale of ["en", "nl"] as const) {
+      const one = buildAddedNotice({ count: 1, locale });
+      expect(one.button.url.endsWith("/dashboard")).toBe(true);
+      expect(one.subject.length).toBeGreaterThan(10);
+      expect(buildAddedNotice({ count: 3, locale }).heading).toContain("3");
+    }
   });
 });
 

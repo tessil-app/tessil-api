@@ -349,7 +349,8 @@ export const meRoutes = new Elysia({ prefix: "/api/me" })
     },
   )
 
-  // Lets people with the link add files (a token), or stops that (null).
+  // Lets people with the link add files (a token), or stops that (null),
+  // and sets whether the owner is emailed when they do.
   .put(
     "/transfers/:id/adding",
     async ({ me, params, body, originRejected, set }) => {
@@ -371,8 +372,8 @@ export const meRoutes = new Elysia({ prefix: "/api/me" })
         set.status = 404;
         return { error: "Not found" };
       }
-      let hash: string | null = null;
-      if (body.addToken !== null) {
+      let hash: string | null | undefined = body.addToken === null ? null : undefined;
+      if (typeof body.addToken === "string") {
         // Turning it off is always allowed; turning it on needs the plan.
         if (!resolveCaps(me).twoWayTransfers) {
           set.status = 403;
@@ -391,7 +392,11 @@ export const meRoutes = new Elysia({ prefix: "/api/me" })
         }
         hash = hashAddToken(bytes);
       }
-      if (!(await setOwnedTransferAdding(me.id, params.id, hash))) {
+      if (hash === undefined && body.notify === undefined) {
+        set.status = 400;
+        return { error: "Nothing to change." };
+      }
+      if (!(await setOwnedTransferAdding(me.id, params.id, { addTokenHash: hash, notifyOnAdd: body.notify }))) {
         set.status = 404;
         return { error: "Not found" };
       }
@@ -399,7 +404,10 @@ export const meRoutes = new Elysia({ prefix: "/api/me" })
       return null;
     },
     {
-      body: t.Object({ addToken: t.Union([t.String({ maxLength: 64 }), t.Null()]) }),
+      body: t.Object({
+        addToken: t.Optional(t.Union([t.String({ maxLength: 64 }), t.Null()])),
+        notify: t.Optional(t.Boolean()),
+      }),
     },
   )
 

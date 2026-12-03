@@ -17,7 +17,7 @@ import {
 import { limitFor, resolveCaps } from '../config/tiers';
 import { findUserById } from '../auth/users';
 import { getPortal } from '../services/portal.service';
-import { notifyOfDelivery } from '../services/deliveryNotice.service';
+import { notifyOfAddition, notifyOfDelivery } from '../services/deliveryNotice.service';
 import { deviceAccess } from '../auth/deviceAuth';
 import type { User } from '../db/schema';
 import { exceedsTotalLimit } from '../utils/limits';
@@ -630,6 +630,7 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
     }
     logCompletedTransfer(transfer).catch(() => {}); // fire-and-forget, never blocks response
     if (transfer.portalId) void notifyOfDelivery(transfer.portalId);
+    if (transfer.parentId) void notifyOfAddition(transfer.parentId);
 
     return {
       success: true,

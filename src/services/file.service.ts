@@ -3,7 +3,7 @@ import { eq, and, or, gt, lt, desc, sql, notExists, inArray, count } from 'drizz
 import { alias } from 'drizzle-orm/pg-core';
 import { nanoid } from 'nanoid';
 import { db } from '../db';
-import { transfers, files, portals, transferEvents, type NewTransfer, type NewFile, type Transfer, type File } from '../db/schema';
+import { transfers, files, portals, users, transferEvents, type NewTransfer, type NewFile, type Transfer, type File } from '../db/schema';
 
 // Optional encrypted-title pair carried alongside transfer creation.
 // Both fields are set together or not at all (server invariant — see
@@ -64,16 +64,22 @@ export function addTokenMatches(transfer: Pick<Transfer, 'addTokenHash'>, token:
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
-// Turns adding on (a hash) or off (null) for a finished transfer of the
-// user's. False when it is not theirs, gone or unfinished.
+// Changes whether a finished transfer of the user's takes added files (a
+// hash, or null to stop) and whether they are emailed about them. False
+// when it is not theirs, gone or unfinished.
 export async function setOwnedTransferAdding(
   userId: string,
   transferId: string,
-  addTokenHash: string | null,
+  change: { addTokenHash?: string | null; notifyOnAdd?: boolean },
 ): Promise<boolean> {
   const updated = await db
     .update(transfers)
-    .set({ addTokenHash })
+    .set({
+      ...(change.addTokenHash !== undefined ? { addTokenHash: change.addTokenHash } : {}),
+      ...(change.notifyOnAdd !== undefined ? { notifyOnAdd: change.notifyOnAdd } : {}),
+      // Nothing to announce once adding is off.
+      ...(change.addTokenHash === null ? { notifyOnAdd: false } : {}),
+    })
     .where(
       and(
         eq(transfers.id, transferId),
@@ -97,6 +103,69 @@ export async function createAddition(parent: Pick<Transfer, 'id' | 'expiresAt'>)
     isCompleted: false,
   }).returning();
   return transfer;
+}
+
+const ADD_NOTICE_INTERVAL = sql`interval '10 minutes'`;
+
+/**
+ * Claims the right to email a transfer's owner about added files: at once
+ * for the first, then at most once per interval. Returns who to tell and
+ * how many additions arrived since the last email, or null when no email
+ * is due. The claim locks the row, so parallel additions cannot both win.
+ */
+export async function claimAddNotice(
+  parentId: string,
+): Promise<{ email: string; locale: string | null; count: number } | null> {
+  const claimed = await db.execute<{ prev: Date | string | null; user_id: string }>(sql`
+    WITH prev AS (
+      SELECT id, user_id, add_notified_at FROM transfers
+      WHERE id = ${parentId}
+        AND notify_on_add AND is_deleted = false AND user_id IS NOT NULL
+        AND (add_notified_at IS NULL OR add_notified_at < now() - ${ADD_NOTICE_INTERVAL})
+      FOR UPDATE
+    )
+    UPDATE transfers t SET add_notified_at = now()
+    FROM prev WHERE t.id = prev.id
+    RETURNING prev.add_notified_at AS prev, prev.user_id AS user_id
+  `);
+  const row = [...claimed][0];
+  if (!row) return null;
+
+  let arrived = 1;
+  if (row.prev !== null) {
+    const [n] = await db
+      .select({ n: count() })
+      .from(transfers)
+      .where(
+        and(
+          eq(transfers.parentId, parentId),
+          eq(transfers.isCompleted, true),
+          sql`${transfers.completedAt} > ${new Date(row.prev).toISOString()}::timestamptz`,
+        ),
+      );
+    arrived = Number(n?.n ?? 0);
+  }
+  const [owner] = await db
+    .select({ email: users.email, locale: users.locale, deletedAt: users.deletedAt })
+    .from(users)
+    .where(eq(users.id, row.user_id))
+    .limit(1);
+  if (!owner || owner.deletedAt) return null;
+  return { email: owner.email, locale: owner.locale, count: arrived };
+}
+
+/** Transfers with additions nobody was emailed about, whose quiet interval has passed. */
+export async function transfersOwedAddNotice(): Promise<string[]> {
+  const rows = await db.execute<{ id: string }>(sql`
+    SELECT p.id FROM transfers p
+    WHERE p.notify_on_add AND p.is_deleted = false
+      AND p.add_notified_at < now() - ${ADD_NOTICE_INTERVAL}
+      AND EXISTS (
+        SELECT 1 FROM transfers a
+        WHERE a.parent_id = p.id AND a.is_completed AND a.completed_at > p.add_notified_at
+      )
+  `);
+  return [...rows].map((r) => r.id);
 }
 
 export interface AddedFile extends File {
@@ -414,6 +483,8 @@ export interface OwnedTransferSummary {
   canAdd: boolean;
   /** Files others have added so far. */
   addedCount: number;
+  /** The owner is emailed when files are added. */
+  notifyOnAdd: boolean;
 }
 
 function bytesToBase64Url(bytes: Uint8Array): string {
@@ -450,6 +521,7 @@ export async function listTransfersForUser(
       encryptedTitleIv: transfers.encryptedTitleIv,
       deviceId: transfers.deviceId,
       addTokenHash: transfers.addTokenHash,
+      notifyOnAdd: transfers.notifyOnAdd,
       addedCount: sql<number>`(
         select count(*) from files af
         join transfers ad on ad.id = af.transfer_id
@@ -478,6 +550,7 @@ export async function listTransfersForUser(
     encryptedTitleIv: r.encryptedTitleIv,
     deviceId: r.deviceId,
     canAdd: r.addTokenHash !== null,
+    notifyOnAdd: r.notifyOnAdd,
     addedCount: Number(r.addedCount ?? 0),
     // postgres.js returns bigint aggregates as strings — coerce explicitly
     fileCount: Number(r.fileCount ?? 0),
