@@ -1,0 +1,296 @@
+// Transfers that people with the link can add files to, and deleting
+// several transfers at once. See docs/adr/0018-two-things-transfers-and-forms.md.
+
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { eq } from "drizzle-orm";
+import { createApp } from "../../src/app";
+import { db } from "../../src/db";
+import { transfers, users } from "../../src/db/schema";
+import { getStoredBytes } from "../../src/services/file.service";
+import { resetRateLimits } from "../../src/services/ratelimit.service";
+import { authedRequest, createAuthedUser } from "../helpers/auth";
+import { ensureMigrations, resetDb } from "../helpers/db";
+
+const APP_URL = process.env.APP_URL!;
+const JSON_HEADERS = { Origin: APP_URL, "Content-Type": "application/json" };
+
+let app: ReturnType<typeof createApp>;
+
+beforeAll(async () => {
+  await ensureMigrations();
+  app = createApp();
+});
+beforeEach(async () => {
+  await resetDb();
+  await resetRateLimits();
+});
+afterAll(resetDb);
+
+const b64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64url");
+const TOKEN = b64(new Uint8Array(32).fill(7));
+const OTHER_TOKEN = b64(new Uint8Array(32).fill(8));
+const FILE_FIELDS = {
+  contentType: "application/octet-stream",
+  encryptedName: "x".repeat(32),
+  encryptedNameIv: "y".repeat(24),
+  fileIv: "z".repeat(24),
+};
+
+function call(cookie: string | null, method: string, path: string, body?: object, headers: object = {}) {
+  const init: RequestInit = { method, headers: { ...JSON_HEADERS, ...headers } };
+  if (body) init.body = JSON.stringify(body);
+  const url = `${APP_URL}${path}`;
+  return app.handle(cookie ? authedRequest(cookie, url, init) : new Request(url, init));
+}
+
+async function account(tier = "pro") {
+  const authed = await createAuthedUser();
+  await db.update(users).set({ tier }).where(eq(users.id, authed.user.id));
+  return authed;
+}
+
+/** A finished transfer with one file. */
+async function send(cookie: string | null, extra: object = {}, size = 1024) {
+  const created = await call(cookie, "POST", "/api/upload/create-transfer", { expiresInHours: 24, ...extra });
+  if (created.status !== 200) return { created, transferId: "", fileId: "" };
+  const { transferId } = (await created.json()) as { transferId: string };
+  const init = await call(cookie, "POST", "/api/upload/init-multipart", { transferId, size, ...FILE_FIELDS });
+  expect(init.status).toBe(200);
+  const { fileId } = (await init.json()) as { fileId: string };
+  const done = await call(cookie, "POST", "/api/upload/complete", { transferId });
+  expect(done.status).toBe(200);
+  return { created, transferId, fileId };
+}
+
+function startAddition(transferId: string, addToken = TOKEN, headers: object = {}) {
+  return call(null, "POST", `/api/transfers/${transferId}/additions`, { addToken }, headers);
+}
+
+/** A whole addition by an outsider with the link. */
+async function add(parentId: string, size = 2048) {
+  const res = await startAddition(parentId);
+  expect(res.status).toBe(201);
+  const { transferId } = (await res.json()) as { transferId: string };
+  const init = await call(null, "POST", "/api/upload/init-multipart", { transferId, size, ...FILE_FIELDS });
+  expect(init.status).toBe(200);
+  const { fileId } = (await init.json()) as { fileId: string };
+  const done = await call(null, "POST", "/api/upload/complete", { transferId });
+  expect(done.status).toBe(200);
+  return { transferId, fileId };
+}
+
+type Listing = { canAdd: boolean; files: { id: string; added?: boolean; addedAt?: string }[] };
+const listing = async (id: string) =>
+  (await (await call(null, "GET", `/api/download/transfer/${id}`)).json()) as Listing;
+
+describe("turning it on", () => {
+  it("is refused without the plan and without an account", async () => {
+    const free = await account("free");
+    expect((await send(free.cookie, { addToken: TOKEN })).created.status).toBe(403);
+    expect((await send(null, { addToken: TOKEN })).created.status).toBe(403);
+  });
+
+  it("works when sending on a paid plan", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
+    expect((await listing(transferId)).canAdd).toBe(true);
+  });
+
+  it("can be switched on and off afterwards by the owner only", async () => {
+    const pro = await account();
+    const other = await account();
+    const { transferId } = await send(pro.cookie);
+    expect((await listing(transferId)).canAdd).toBe(false);
+
+    const path = `/api/me/transfers/${transferId}/adding`;
+    expect((await call(other.cookie, "PUT", path, { addToken: TOKEN })).status).toBe(404);
+    expect((await call(pro.cookie, "PUT", path, { addToken: "short" })).status).toBe(400);
+    expect((await call(pro.cookie, "PUT", path, { addToken: TOKEN })).status).toBe(204);
+    expect((await listing(transferId)).canAdd).toBe(true);
+    expect((await call(pro.cookie, "PUT", path, { addToken: null })).status).toBe(204);
+    expect((await startAddition(transferId)).status).toBe(404);
+  });
+
+  it("can be switched off, not on, after the plan ends", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
+    await db.update(users).set({ tier: "free" }).where(eq(users.id, pro.user.id));
+    const path = `/api/me/transfers/${transferId}/adding`;
+    expect((await call(pro.cookie, "PUT", path, { addToken: OTHER_TOKEN })).status).toBe(403);
+    expect((await call(pro.cookie, "PUT", path, { addToken: null })).status).toBe(204);
+  });
+});
+
+describe("adding files", () => {
+  it("lists added files for everyone with the link, marked as added", async () => {
+    const pro = await account();
+    const { transferId, fileId } = await send(pro.cookie, { addToken: TOKEN });
+    const added = await add(transferId);
+
+    const body = await listing(transferId);
+    expect(body.files.map((f) => f.id)).toEqual([fileId, added.fileId]);
+    expect(body.files[0].added).toBeUndefined();
+    expect(body.files[1].added).toBe(true);
+    expect(typeof body.files[1].addedAt).toBe("string");
+
+    const url = await call(null, "GET", `/api/download/file/${added.fileId}/url`);
+    expect(url.status).toBe(200);
+  });
+
+  it("shows them to the owner with a count", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
+    const added = await add(transferId);
+
+    const list = (await (await call(pro.cookie, "GET", "/api/me/transfers")).json()) as {
+      transfers: { id: string; canAdd: boolean; addedCount: number; fileCount: number }[];
+    };
+    expect(list.transfers).toHaveLength(1);
+    expect(list.transfers[0]).toMatchObject({ id: transferId, canAdd: true, addedCount: 1, fileCount: 1 });
+
+    const files = (await (await call(pro.cookie, "GET", `/api/me/transfers/${transferId}/files`)).json()) as {
+      files: { id: string; addedAt?: string }[];
+    };
+    expect(files.files).toHaveLength(2);
+    expect(files.files.find((f) => f.id === added.fileId)?.addedAt).toBeDefined();
+  });
+
+  it("needs the right token, and looks like nothing without it", async () => {
+    const pro = await account();
+    const twoWay = await send(pro.cookie, { addToken: TOKEN });
+    const oneWay = await send(pro.cookie);
+    expect((await startAddition(twoWay.transferId, OTHER_TOKEN)).status).toBe(404);
+    expect((await startAddition(oneWay.transferId)).status).toBe(404);
+    expect((await startAddition("x".repeat(21))).status).toBe(404);
+  });
+
+  it("is refused once the owner's plan no longer includes it", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
+    const started = await startAddition(transferId);
+    const addition = ((await started.json()) as { transferId: string }).transferId;
+
+    await db.update(users).set({ tier: "free" }).where(eq(users.id, pro.user.id));
+    expect((await startAddition(transferId)).status).toBe(403);
+    const init = await call(null, "POST", "/api/upload/init-multipart", {
+      transferId: addition,
+      size: 10,
+      ...FILE_FIELDS,
+    });
+    expect(init.status).toBe(403);
+  });
+
+  it("is refused after the transfer has expired", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
+    await db.update(transfers).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(transfers.id, transferId));
+    expect((await startAddition(transferId)).status).toBe(404);
+  });
+
+  it("needs the password token on a protected transfer", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN, password: "a-long-verifier" });
+    expect((await startAddition(transferId)).status).toBe(401);
+
+    const verify = await call(null, "POST", `/api/download/transfer/${transferId}/verify`, {
+      password: "a-long-verifier",
+    });
+    const { accessToken } = (await verify.json()) as { accessToken: string };
+    const started = await startAddition(transferId, TOKEN, { "x-transfer-token": accessToken });
+    expect(started.status).toBe(201);
+
+    // The added file sits behind the same password.
+    const addition = ((await started.json()) as { transferId: string }).transferId;
+    const init = await call(null, "POST", "/api/upload/init-multipart", {
+      transferId: addition,
+      size: 10,
+      ...FILE_FIELDS,
+    });
+    const { fileId } = (await init.json()) as { fileId: string };
+    expect((await call(null, "POST", "/api/upload/complete", { transferId: addition })).status).toBe(200);
+    expect((await call(null, "GET", `/api/download/file/${fileId}/url`)).status).toBe(401);
+    const withToken = await call(null, "GET", `/api/download/file/${fileId}/url`, undefined, {
+      "x-transfer-token": accessToken,
+    });
+    expect(withToken.status).toBe(200);
+  });
+
+  it("never serves an addition on its own", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
+    const added = await add(transferId);
+    expect((await call(null, "GET", `/api/download/transfer/${added.transferId}`)).status).toBe(404);
+  });
+
+  it("counts added bytes against the owner", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN }, 1000);
+    await add(transferId, 500);
+    expect(await getStoredBytes(pro.user.id)).toBe(1500);
+  });
+
+  it("stays closed to more files once an addition is finished", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
+    const added = await add(transferId);
+    const again = await call(null, "POST", "/api/upload/init-multipart", {
+      transferId: added.transferId,
+      size: 10,
+      ...FILE_FIELDS,
+    });
+    expect(again.status).toBe(409);
+  });
+});
+
+describe("removing", () => {
+  it("lets the owner remove an added file and nobody else", async () => {
+    const pro = await account();
+    const other = await account();
+    const { transferId, fileId } = await send(pro.cookie, { addToken: TOKEN });
+    const added = await add(transferId);
+    const path = `/api/me/transfers/${transferId}/files/${added.fileId}`;
+
+    expect((await call(other.cookie, "DELETE", path)).status).toBe(404);
+    const res = await call(pro.cookie, "DELETE", path);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { remaining: number }).remaining).toBe(1);
+
+    const body = await listing(transferId);
+    expect(body.files.map((f) => f.id)).toEqual([fileId]);
+  });
+
+  it("takes the added files along when the transfer is deleted", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
+    const added = await add(transferId);
+    expect((await call(pro.cookie, "DELETE", `/api/me/transfers/${transferId}`)).status).toBe(204);
+
+    const [row] = await db.select().from(transfers).where(eq(transfers.id, added.transferId));
+    expect(row.isDeleted).toBe(true);
+    expect((await call(null, "GET", `/api/download/file/${added.fileId}/url`)).status).toBe(404);
+    expect(await getStoredBytes(pro.user.id)).toBe(0);
+  });
+});
+
+describe("deleting several at once", () => {
+  it("deletes the caller's own and skips the rest", async () => {
+    const pro = await account();
+    const other = await account();
+    const a = await send(pro.cookie);
+    const b = await send(pro.cookie);
+    const theirs = await send(other.cookie);
+
+    const res = await call(pro.cookie, "POST", "/api/me/transfers/delete", {
+      ids: [a.transferId, b.transferId, theirs.transferId, "nonsense"],
+    });
+    expect(res.status).toBe(200);
+    const { deleted } = (await res.json()) as { deleted: string[] };
+    expect(deleted.sort()).toEqual([a.transferId, b.transferId].sort());
+    expect((await call(null, "GET", `/api/download/transfer/${theirs.transferId}`)).status).toBe(200);
+    expect((await call(null, "GET", `/api/download/transfer/${a.transferId}`)).status).toBe(404);
+  });
+
+  it("needs a session", async () => {
+    expect((await call(null, "POST", "/api/me/transfers/delete", { ids: ["x".repeat(21)] })).status).toBe(401);
+  });
+});

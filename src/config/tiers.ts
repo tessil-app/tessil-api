@@ -24,6 +24,8 @@ export interface TierCaps {
   maxForms: number;
   /** Access keys an account may have. 0 without an account. */
   maxDevices: number;
+  /** May let people with a transfer's link add files to it. */
+  twoWayTransfers: boolean;
 }
 
 /** Accounts a portal can be shared with, besides its owner. One, for now. */
@@ -40,6 +42,7 @@ const ANONYMOUS_CAPS: TierCaps = {
   maxPortals: 0,
   maxForms: 0,
   maxDevices: 0,
+  twoWayTransfers: false,
 };
 
 // Free reads from env so production deploys can override the defaults
@@ -57,6 +60,7 @@ function freeCaps(): TierCaps {
     maxPortals: 0,
     maxForms: 0,
     maxDevices: 1,
+    twoWayTransfers: false,
   };
 }
 
@@ -81,6 +85,7 @@ function proCaps(): TierCaps {
     maxPortals: env.PLAN_PRO_MAX_PORTALS,
     maxForms: env.PLAN_PRO_MAX_FORMS,
     maxDevices: 3,
+    twoWayTransfers: true,
   };
 }
 

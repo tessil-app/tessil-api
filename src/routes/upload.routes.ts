@@ -1,5 +1,5 @@
 import { Elysia, t } from 'elysia';
-import { createTransfer, completeTransfer, abortTransfer, logCompletedTransfer, createFile, createFileWithinQuota, deleteFileById, getFileById, getTransferTotalSize, getValidTransfer, getTransferById, getFilesByTransferId, removeStoredFiles, setFileUploadId } from '../services/file.service';
+import { ADD_TOKEN_BYTES, hashAddToken, createTransfer, completeTransfer, abortTransfer, logCompletedTransfer, createFile, createFileWithinQuota, deleteFileById, getFileById, getTransferTotalSize, getValidTransfer, getTransferById, getFilesByTransferId, removeStoredFiles, setFileUploadId } from '../services/file.service';
 import {
   completeMultipartUpload,
   headObject,
@@ -51,6 +51,16 @@ async function depositTarget(portalId: string): Promise<{ owner: User } | null> 
   if (!portal || portal.isDisabled) return null;
   const owner = await findUserById(portal.ownerId);
   if (!owner || owner.deletedAt || limitFor(resolveCaps(owner), portal.kind) === 0) return null;
+  return { owner };
+}
+
+// The account an addition is stored for, or null when its transfer is
+// gone, no longer takes files, or its owner's plan no longer includes that.
+async function additionTarget(parentId: string): Promise<{ owner: User } | null> {
+  const parent = await getValidTransfer(parentId);
+  if (!parent || !parent.isCompleted || parent.addTokenHash === null || parent.userId === null) return null;
+  const owner = await findUserById(parent.userId);
+  if (!owner || owner.deletedAt || !resolveCaps(owner).twoWayTransfers) return null;
   return { owner };
 }
 
@@ -111,7 +121,27 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
       };
     }
 
-    const { expiresInHours, password, passwordSalt, maxDownloads, encryptedTitle, encryptedTitleIv } = body;
+    const { expiresInHours, password, passwordSalt, maxDownloads, encryptedTitle, encryptedTitleIv, addToken } = body;
+
+    // Letting people with the link add files is for an owned transfer on
+    // a plan that includes it.
+    let addTokenHash: string | null = null;
+    if (addToken !== undefined) {
+      if (!me || !caps.twoWayTransfers) {
+        set.status = 403;
+        return {
+          error: 'Your plan does not include transfers that others can add to.',
+          code: 'two_way_not_in_plan',
+          upgradeUrl: '/pricing',
+        };
+      }
+      const tokenBytes = decodeBase64Url(addToken);
+      if (!tokenBytes || tokenBytes.length !== ADD_TOKEN_BYTES) {
+        set.status = 400;
+        return { error: 'addToken must be 32 bytes (base64url).' };
+      }
+      addTokenHash = hashAddToken(tokenBytes);
+    }
 
     // Validate expiration against the tier's allowed list.
     if (!caps.allowedExpiryHours.includes(expiresInHours)) {
@@ -161,6 +191,7 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
       titleResult.value,
       passwordSalt,
       device?.id ?? null,
+      addTokenHash,
     );
 
     return {
@@ -175,6 +206,7 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
       maxDownloads: t.Optional(t.Number({ minimum: 1, maximum: 100 })),
       encryptedTitle: t.Optional(t.String({ maxLength: ENCRYPTED_TITLE_MAX_LENGTH })),
       encryptedTitleIv: t.Optional(t.String({ maxLength: ENCRYPTED_TITLE_IV_LENGTH })),
+      addToken: t.Optional(t.String({ maxLength: 64 })),
     })
   })
 
@@ -225,7 +257,12 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
     // calling. A deposit counts against its portal's owner; an ownerless
     // transfer gets anonymous limits even when a paying user is signed in,
     // or paid size caps would apply to bytes no storage quota accounts for.
-    const deposit = transfer.portalId ? await depositTarget(transfer.portalId) : null;
+    const addition = transfer.parentId ? await additionTarget(transfer.parentId) : null;
+    if (transfer.parentId && !addition) {
+      set.status = 403;
+      return { error: 'This transfer is not accepting files right now.', code: 'transfer_not_accepting' };
+    }
+    const deposit = addition ?? (transfer.portalId ? await depositTarget(transfer.portalId) : null);
     if (transfer.portalId && !deposit) {
       set.status = 403;
       return { error: 'This portal is not accepting files right now.', code: 'portal_not_accepting' };
@@ -299,13 +336,19 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
             owner.id,
             caps.storageBytes,
             fileData,
-            deposit ? { portalId: transfer.portalId!, maxBytes: caps.maxTransferSize } : undefined,
+            transfer.parentId
+              ? { parentId: transfer.parentId, maxBytes: caps.maxTransferSize }
+              : deposit
+                ? { portalId: transfer.portalId!, maxBytes: caps.maxTransferSize }
+                : undefined,
           )
         : await createFile(fileData);
     if (!file) {
       await releaseVolume();
       set.status = 413;
-      return deposit
+      return transfer.parentId
+        ? { error: 'This transfer cannot take more files right now.', code: 'transfer_full' }
+        : deposit
         ? { error: 'This portal is full and cannot accept files right now.', code: 'portal_full' }
         : {
             error: 'Your storage is full. Delete a transfer or wait for one to expire.',
@@ -457,7 +500,10 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
     // would otherwise each refund it and drive the counter below what was
     // really uploaded.
     if (await deleteFileById(file.id)) {
-      if (transfer.portalId) {
+      if (transfer.parentId) {
+        const parent = await getTransferById(transfer.parentId);
+        if (parent?.userId) await releaseVolumeLimit(parent.userId, portalIntakeVolume(0, 0), file.size);
+      } else if (transfer.portalId) {
         // A portal deleted meanwhile has nobody left to refund.
         const portal = await getPortal(transfer.portalId);
         if (portal) await releaseVolumeLimit(portal.ownerId, portalIntakeVolume(0, 0), file.size);
@@ -546,6 +592,12 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
         return { error: 'wrappedKey must be 60 bytes (base64url).' };
       }
       vaultWrap = { wrappedKey: wrappedKeyBytes };
+    }
+
+    // An addition is only worth finishing while its transfer still takes files.
+    if (transfer.parentId && !(await additionTarget(transfer.parentId))) {
+      set.status = 403;
+      return { error: 'This transfer is not accepting files right now.', code: 'transfer_not_accepting' };
     }
 
     // Verify every declared file is actually in storage at the expected

@@ -632,6 +632,9 @@ export const rateLimiters = {
   // source and per portal instead of by anyone's upload allowance.
   portalDepositPerSource: { prefix: 'portal-deposit-source', windowSeconds: HOUR_SECONDS, maxRequests: 10 },
   portalDepositPerPortal: { prefix: 'portal-deposit-portal', windowSeconds: HOUR_SECONDS, maxRequests: 60 },
+  // Starting an addition to a transfer that takes files from its link.
+  additionPerSource: { prefix: 'addition-source', windowSeconds: HOUR_SECONDS, maxRequests: 10 },
+  additionPerTransfer: { prefix: 'addition-transfer', windowSeconds: HOUR_SECONDS, maxRequests: 60 },
   // A form can be filled in by a whole room on one connection, and a
   // response without files is small, so forms get far more room.
   formPublic: { prefix: 'form-public', windowSeconds: 60, maxRequests: 240 },

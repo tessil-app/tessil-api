@@ -52,7 +52,16 @@ export const transfers = pgTable('transfers', {
   // The deposit's key, sealed in the depositor's browser to the portal's
   // public key. NULL on ordinary transfers.
   sealedKey: bytea('sealed_key'),
+  // SHA-256 of the add token, which the browser derives from the transfer
+  // key. Set means people with the link may add files. See ADR-0018.
+  addTokenHash: varchar('add_token_hash', { length: 64 }),
+  // Set on an addition: files someone with the link added to the transfer
+  // named here. An addition has no owner and expires with its parent.
+  parentId: varchar('parent_id', { length: 21 }),
 }, (table) => ({
+  parentIdx: index('transfers_parent_id_idx')
+    .on(table.parentId)
+    .where(sql`${table.parentId} IS NOT NULL`),
   portalIdx: index('transfers_portal_id_idx')
     .on(table.portalId, table.createdAt)
     .where(sql`${table.portalId} IS NOT NULL`),

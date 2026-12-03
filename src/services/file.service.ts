@@ -1,4 +1,6 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { eq, and, or, gt, lt, desc, sql, notExists, inArray, count } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 import { nanoid } from 'nanoid';
 import { db } from '../db';
 import { transfers, files, portals, transferEvents, type NewTransfer, type NewFile, type Transfer, type File } from '../db/schema';
@@ -21,6 +23,7 @@ export async function createTransfer(
   title?: TransferTitleInput | null,
   passwordSalt?: string | null,
   deviceId?: string | null,
+  addTokenHash?: string | null,
 ): Promise<Transfer> {
   const id = nanoid();
   const expiresAt = new Date();
@@ -40,9 +43,82 @@ export async function createTransfer(
     encryptedTitle: title?.encryptedTitle ?? null,
     encryptedTitleIv: title?.encryptedTitleIv ?? null,
     deviceId: deviceId ?? null,
+    addTokenHash: addTokenHash ?? null,
   }).returning();
 
   return transfer;
+}
+
+export const ADD_TOKEN_BYTES = 32;
+
+/** What to store for a transfer's add token. */
+export function hashAddToken(token: Uint8Array): string {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+/** True when the transfer accepts added files and `token` is the one for it. */
+export function addTokenMatches(transfer: Pick<Transfer, 'addTokenHash'>, token: Uint8Array): boolean {
+  if (transfer.addTokenHash === null) return false;
+  const expected = Buffer.from(transfer.addTokenHash, 'hex');
+  const actual = Buffer.from(hashAddToken(token), 'hex');
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+
+// Turns adding on (a hash) or off (null) for a finished transfer of the
+// user's. False when it is not theirs, gone or unfinished.
+export async function setOwnedTransferAdding(
+  userId: string,
+  transferId: string,
+  addTokenHash: string | null,
+): Promise<boolean> {
+  const updated = await db
+    .update(transfers)
+    .set({ addTokenHash })
+    .where(
+      and(
+        eq(transfers.id, transferId),
+        eq(transfers.userId, userId),
+        eq(transfers.isDeleted, false),
+        eq(transfers.isCompleted, true),
+      ),
+    )
+    .returning({ id: transfers.id });
+  return updated.length > 0;
+}
+
+// An addition: files someone with the link adds to a finished transfer.
+// Like a deposit it is a transfer of its own with no owner, so uploading
+// works as it always does. It ends when its parent does.
+export async function createAddition(parent: Pick<Transfer, 'id' | 'expiresAt'>): Promise<Transfer> {
+  const [transfer] = await db.insert(transfers).values({
+    id: nanoid(),
+    parentId: parent.id,
+    expiresAt: parent.expiresAt,
+    isCompleted: false,
+  }).returning();
+  return transfer;
+}
+
+export interface AddedFile extends File {
+  addedAt: Date;
+}
+
+/** Files of the finished additions to a transfer, oldest first. */
+export async function getAddedFiles(parentId: string): Promise<AddedFile[]> {
+  const rows = await db
+    .select({ file: files, completedAt: transfers.completedAt, createdAt: transfers.createdAt })
+    .from(files)
+    .innerJoin(transfers, eq(transfers.id, files.transferId))
+    .where(
+      and(
+        eq(transfers.parentId, parentId),
+        eq(transfers.isCompleted, true),
+        eq(transfers.isDeleted, false),
+        eq(files.isDeleted, false),
+      ),
+    )
+    .orderBy(transfers.createdAt, files.createdAt);
+  return rows.map((r) => ({ ...r.file, addedAt: r.completedAt ?? r.createdAt }));
 }
 
 // Owner-scoped title update. Returns true on success, false when
@@ -169,7 +245,7 @@ export async function getValidTransfer(id: string): Promise<Transfer | null> {
 // share link, and only the portal's members may read it.
 export async function getCompletedValidTransfer(id: string): Promise<Transfer | null> {
   const transfer = await getValidTransfer(id);
-  if (!transfer || transfer.portalId !== null) return null;
+  if (!transfer || transfer.portalId !== null || transfer.parentId !== null) return null;
 
   // Only expose completed transfers to downloaders
   if (!transfer.isCompleted) return null;
@@ -334,6 +410,10 @@ export interface OwnedTransferSummary {
   encryptedTitleIv: string | null;
   /** The access key that sent it, if one did. Its wrapped key is that key's, not the vault's. */
   deviceId: string | null;
+  /** People with the link may add files. */
+  canAdd: boolean;
+  /** Files others have added so far. */
+  addedCount: number;
 }
 
 function bytesToBase64Url(bytes: Uint8Array): string {
@@ -369,6 +449,13 @@ export async function listTransfersForUser(
       encryptedTitle: transfers.encryptedTitle,
       encryptedTitleIv: transfers.encryptedTitleIv,
       deviceId: transfers.deviceId,
+      addTokenHash: transfers.addTokenHash,
+      addedCount: sql<number>`(
+        select count(*) from files af
+        join transfers ad on ad.id = af.transfer_id
+        where ad.parent_id = "transfers"."id" and ad.is_completed = true
+          and ad.is_deleted = false and af.is_deleted = false
+      )`,
       fileCount: sql<number>`coalesce(count(${files.id}) filter (where ${files.isDeleted} = false), 0)`,
       totalBytes: sql<number>`coalesce(sum(${files.size}) filter (where ${files.isDeleted} = false), 0)`,
     })
@@ -390,6 +477,8 @@ export async function listTransfersForUser(
     encryptedTitle: r.encryptedTitle,
     encryptedTitleIv: r.encryptedTitleIv,
     deviceId: r.deviceId,
+    canAdd: r.addTokenHash !== null,
+    addedCount: Number(r.addedCount ?? 0),
     // postgres.js returns bigint aggregates as strings — coerce explicitly
     fileCount: Number(r.fileCount ?? 0),
     totalBytes: Number(r.totalBytes ?? 0),
@@ -406,6 +495,8 @@ export interface OwnedTransferFileMetadata {
   encryptedNameIv: string;
   size: number;
   mimeType: string | null;
+  /** Set on a file someone with the link added: when it arrived. */
+  addedAt?: string;
 }
 
 export async function getFileMetadataForOwnedTransfer(
@@ -433,13 +524,46 @@ export async function getFileMetadataForOwnedTransfer(
     .from(files)
     .where(and(eq(files.transferId, transferId), eq(files.isDeleted, false)));
 
-  return rows.map((r) => ({
-    id: r.id,
-    encryptedName: r.encryptedName,
-    encryptedNameIv: r.encryptedNameIv,
-    size: Number(r.size),
-    mimeType: r.mimeType,
-  }));
+  const added = await getAddedFiles(transferId);
+  return [
+    ...rows.map((r) => ({
+      id: r.id,
+      encryptedName: r.encryptedName,
+      encryptedNameIv: r.encryptedNameIv,
+      size: Number(r.size),
+      mimeType: r.mimeType,
+    })),
+    ...added.map((f) => ({
+      id: f.id,
+      encryptedName: f.encryptedName,
+      encryptedNameIv: f.encryptedNameIv,
+      size: Number(f.size),
+      mimeType: f.mimeType,
+      addedAt: f.addedAt.toISOString(),
+    })),
+  ];
+}
+
+// What others added goes when the transfer does.
+async function softDeleteAdditions(parentIds: string[]): Promise<void> {
+  if (parentIds.length === 0) return;
+  await db
+    .update(transfers)
+    .set({ isDeleted: true })
+    .where(and(inArray(transfers.parentId, parentIds), eq(transfers.isDeleted, false)));
+}
+
+/** Deletes those of `ids` the user owns. Returns the ones that went. */
+export async function softDeleteOwnedTransfers(userId: string, ids: string[]): Promise<string[]> {
+  if (ids.length === 0) return [];
+  const updated = await db
+    .update(transfers)
+    .set({ isDeleted: true })
+    .where(and(inArray(transfers.id, ids), eq(transfers.userId, userId), eq(transfers.isDeleted, false)))
+    .returning({ id: transfers.id });
+  const gone = updated.map((r) => r.id);
+  await softDeleteAdditions(gone);
+  return gone;
 }
 
 // Returns true when a row was soft-deleted, false when not found
@@ -457,6 +581,7 @@ export async function softDeleteOwnedTransfer(userId: string, transferId: string
     )
     .returning({ id: transfers.id });
 
+  if (updated.length > 0) await softDeleteAdditions([transferId]);
   return updated.length > 0;
 }
 
@@ -487,9 +612,39 @@ export async function deleteOwnedTransferFile(
   const [file] = await db
     .select()
     .from(files)
-    .where(and(eq(files.id, fileId), eq(files.transferId, transferId), eq(files.isDeleted, false)))
+    .where(and(eq(files.id, fileId), eq(files.isDeleted, false)))
     .limit(1);
   if (!file) return { ok: false, reason: 'not_found' };
+
+  // A file someone added sits in an addition to this transfer. Removing
+  // it never takes the owner's transfer with it.
+  if (file.transferId !== transferId) {
+    const [addition] = await db
+      .select({ id: transfers.id })
+      .from(transfers)
+      .where(
+        and(
+          eq(transfers.id, file.transferId),
+          eq(transfers.parentId, transferId),
+          eq(transfers.isDeleted, false),
+          eq(transfers.isCompleted, true),
+        ),
+      )
+      .limit(1);
+    if (!addition) return { ok: false, reason: 'not_found' };
+    if (!(await removeStoredFiles([file]))) return { ok: false, reason: 'storage' };
+    await deleteFileById(file.id);
+    const [inAddition] = await db
+      .select({ n: count() })
+      .from(files)
+      .where(and(eq(files.transferId, addition.id), eq(files.isDeleted, false)));
+    if (Number(inAddition?.n ?? 0) === 0) await markTransferAsDeleted(addition.id);
+    const [own] = await db
+      .select({ n: count() })
+      .from(files)
+      .where(and(eq(files.transferId, transferId), eq(files.isDeleted, false)));
+    return { ok: true, remaining: Number(own?.n ?? 0) };
+  }
 
   if (!(await removeStoredFiles([file]))) return { ok: false, reason: 'storage' };
   await deleteFileById(file.id);
@@ -510,6 +665,7 @@ export async function softDeleteDeviceTransfer(deviceId: string, transferId: str
     .set({ isDeleted: true })
     .where(and(eq(transfers.id, transferId), eq(transfers.deviceId, deviceId), eq(transfers.isDeleted, false)))
     .returning({ id: transfers.id });
+  if (updated.length > 0) await softDeleteAdditions([transferId]);
   return updated.length > 0;
 }
 
@@ -550,14 +706,16 @@ export async function createFile(data: Omit<NewFile, 'id' | 'r2Key' | 'storageTy
 type Queryable = Pick<typeof db, 'select'>;
 
 export async function getStoredBytes(userId: string, executor: Queryable = db): Promise<number> {
+  const parent = alias(transfers, 'parent');
   const [row] = await executor
     .select({ total: sql<number>`coalesce(sum(${files.size}), 0)` })
     .from(files)
     .innerJoin(transfers, eq(transfers.id, files.transferId))
     .leftJoin(portals, eq(portals.id, transfers.portalId))
+    .leftJoin(parent, eq(parent.id, transfers.parentId))
     .where(
       and(
-        or(eq(transfers.userId, userId), eq(portals.ownerId, userId)),
+        or(eq(transfers.userId, userId), eq(portals.ownerId, userId), eq(parent.userId, userId)),
         eq(transfers.isDeleted, false),
         eq(files.isDeleted, false),
       ),
@@ -577,14 +735,28 @@ export async function createFileWithinQuota(
   userId: string,
   quotaBytes: number,
   data: Omit<NewFile, 'id' | 'r2Key' | 'storageType'>,
-  pending?: { portalId: string; maxBytes: number },
+  pending?: { portalId: string; maxBytes: number } | { parentId: string; maxBytes: number },
 ): Promise<File | null> {
   return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`storage:${userId}`}, 0))`);
     const used = await getStoredBytes(userId, tx);
     if (used + data.size > quotaBytes) return null;
 
-    if (pending) {
+    if (pending && 'parentId' in pending) {
+      // Everything others have added to one transfer, finished or not.
+      const [row] = await tx
+        .select({ total: sql<number>`coalesce(sum(${files.size}), 0)` })
+        .from(files)
+        .innerJoin(transfers, eq(transfers.id, files.transferId))
+        .where(
+          and(
+            eq(transfers.parentId, pending.parentId),
+            eq(transfers.isDeleted, false),
+            eq(files.isDeleted, false),
+          ),
+        );
+      if (Number(row?.total ?? 0) + data.size > pending.maxBytes) return null;
+    } else if (pending) {
       const [row] = await tx
         .select({ total: sql<number>`coalesce(sum(${files.size}), 0)` })
         .from(files)

@@ -12,7 +12,7 @@ import { logAuthEvent } from "../auth/events";
 import { buildAccountExport, eraseAccount } from "../auth/users";
 import { SESSION_COOKIE_NAME, SESSION_COOKIE_OPTIONS } from "../auth/sessions";
 import { normaliseEmail } from "../auth/tokens";
-import { getFileMetadataForOwnedTransfer, getStoredBytes, listTransfersForUser, setOwnedTransferTitle, softDeleteOwnedTransfer, deleteOwnedTransferFile } from "../services/file.service";
+import { ADD_TOKEN_BYTES, hashAddToken, getFileMetadataForOwnedTransfer, getStoredBytes, listTransfersForUser, setOwnedTransferAdding, setOwnedTransferTitle, softDeleteOwnedTransfer, softDeleteOwnedTransfers, deleteOwnedTransferFile } from "../services/file.service";
 import { mailLocale, sendAccountDeletedNotification } from "../services/email.service";
 import {
   checkRateLimit,
@@ -309,6 +309,97 @@ export const meRoutes = new Elysia({ prefix: "/api/me" })
 
       set.status = 204;
       return null;
+    },
+  )
+
+  // Several transfers at once, for the list's "delete selected".
+  .post(
+    "/transfers/delete",
+    async ({ me, body, ipContext, originRejected, request, set }) => {
+      if (originRejected) {
+        set.status = 403;
+        return { error: "Forbidden" };
+      }
+      if (!me) {
+        set.status = 401;
+        return { error: "Not authenticated" };
+      }
+      const deleteLimit = await checkRateLimit(me.id, rateLimiters.meTransfersDelete);
+      if (!deleteLimit.allowed) {
+        set.status = 429;
+        set.headers["Retry-After"] = String(deleteLimit.resetIn);
+        return { error: "Rate limit exceeded. Try again later." };
+      }
+      const ids = [...new Set(body.ids)].filter((id) => NANOID_PATTERN.test(id));
+      // IDs that are not theirs or already gone are left out, not reported.
+      const deleted = await softDeleteOwnedTransfers(me.id, ids);
+      for (const _ of deleted) {
+        await logAuthEvent({
+          eventType: "transfer_deleted",
+          userId: me.id,
+          email: me.email,
+          ipContext,
+          userAgent: request.headers.get("user-agent"),
+        });
+      }
+      return { deleted };
+    },
+    {
+      body: t.Object({ ids: t.Array(t.String({ maxLength: 21 }), { minItems: 1, maxItems: 50 }) }),
+    },
+  )
+
+  // Lets people with the link add files (a token), or stops that (null).
+  .put(
+    "/transfers/:id/adding",
+    async ({ me, params, body, originRejected, set }) => {
+      if (originRejected) {
+        set.status = 403;
+        return { error: "Forbidden" };
+      }
+      if (!me) {
+        set.status = 401;
+        return { error: "Not authenticated" };
+      }
+      const limit = await checkRateLimit(me.id, rateLimiters.meTransferTitle);
+      if (!limit.allowed) {
+        set.status = 429;
+        set.headers["Retry-After"] = String(limit.resetIn);
+        return { error: "Rate limit exceeded. Try again later." };
+      }
+      if (!NANOID_PATTERN.test(params.id)) {
+        set.status = 404;
+        return { error: "Not found" };
+      }
+      let hash: string | null = null;
+      if (body.addToken !== null) {
+        // Turning it off is always allowed; turning it on needs the plan.
+        if (!resolveCaps(me).twoWayTransfers) {
+          set.status = 403;
+          return {
+            error: "Your plan does not include transfers that others can add to.",
+            code: "two_way_not_in_plan",
+            upgradeUrl: "/pricing",
+          };
+        }
+        const bytes = /^[A-Za-z0-9_-]+$/.test(body.addToken)
+          ? new Uint8Array(Buffer.from(body.addToken, "base64url"))
+          : null;
+        if (!bytes || bytes.length !== ADD_TOKEN_BYTES) {
+          set.status = 400;
+          return { error: "addToken must be 32 bytes (base64url)." };
+        }
+        hash = hashAddToken(bytes);
+      }
+      if (!(await setOwnedTransferAdding(me.id, params.id, hash))) {
+        set.status = 404;
+        return { error: "Not found" };
+      }
+      set.status = 204;
+      return null;
+    },
+    {
+      body: t.Object({ addToken: t.Union([t.String({ maxLength: 64 }), t.Null()]) }),
     },
   )
 

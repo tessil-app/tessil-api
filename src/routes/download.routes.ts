@@ -1,5 +1,6 @@
 import { Elysia, t } from 'elysia';
-import { getCompletedValidTransfer, getTransferById, getFilesByTransferId, getFileById, claimDownloadSlot, verifyTransferPassword } from '../services/file.service';
+import { getAddedFiles, getCompletedValidTransfer, getTransferById, getFilesByTransferId, getFileById, claimDownloadSlot, verifyTransferPassword, type AddedFile } from '../services/file.service';
+import type { File } from '../db/schema';
 import { getPresignedDownloadUrl } from '../services/r2.service';
 import { checkIpRateLimit, rateLimiters } from '../services/ratelimit.service';
 import { ipContextPlugin } from '../auth/ipContextPlugin';
@@ -10,6 +11,17 @@ const NANOID_PATTERN = /^[A-Za-z0-9_-]{21}$/;
 function isValidNanoId(id: string): boolean {
   return NANOID_PATTERN.test(id);
 }
+
+const fileOut = (file: File) => ({
+  id: file.id,
+  encryptedName: file.encryptedName,
+  encryptedNameIv: file.encryptedNameIv,
+  fileIv: file.fileIv,
+  size: file.size,
+  mimeType: file.mimeType,
+});
+// A file someone with the link added says so, and when.
+const addedOut = (file: AddedFile) => ({ ...fileOut(file), added: true, addedAt: file.addedAt.toISOString() });
 
 export const downloadRoutes = new Elysia({ prefix: '/api/download' })
   .use(ipContextPlugin)
@@ -37,6 +49,8 @@ export const downloadRoutes = new Elysia({ prefix: '/api/download' })
 
     // Get all files for this transfer
     const files = await getFilesByTransferId(transfer.id);
+    const added = await getAddedFiles(transfer.id);
+    const canAdd = transfer.addTokenHash !== null;
 
     // If password protected, return limited metadata. The encrypted
     // title is safe to return pre-verify: the ciphertext is keyed
@@ -50,7 +64,8 @@ export const downloadRoutes = new Elysia({ prefix: '/api/download' })
         passwordRequired: true,
         // NULL on older transfers: the client then sends the password itself.
         passwordSalt: transfer.passwordSalt,
-        fileCount: files.length,
+        fileCount: files.length + added.length,
+        canAdd,
         encryptedTitle: transfer.encryptedTitle,
         encryptedTitleIv: transfer.encryptedTitleIv,
       };
@@ -60,16 +75,10 @@ export const downloadRoutes = new Elysia({ prefix: '/api/download' })
       id: transfer.id,
       expiresAt: transfer.expiresAt,
       passwordRequired: false,
+      canAdd,
       encryptedTitle: transfer.encryptedTitle,
       encryptedTitleIv: transfer.encryptedTitleIv,
-      files: files.map(file => ({
-        id: file.id,
-        encryptedName: file.encryptedName,
-        encryptedNameIv: file.encryptedNameIv,
-        fileIv: file.fileIv,
-        size: file.size,
-        mimeType: file.mimeType
-      }))
+      files: [...files.map(fileOut), ...added.map(addedOut)],
     };
   }, {
     params: t.Object({
@@ -113,6 +122,7 @@ export const downloadRoutes = new Elysia({ prefix: '/api/download' })
 
     // Get all files for this transfer
     const files = await getFilesByTransferId(transfer.id);
+    const added = await getAddedFiles(transfer.id);
 
     // Issue a short-lived "password OK" token so subsequent
     // /file/:id/url calls under this transfer don't need to
@@ -126,16 +136,10 @@ export const downloadRoutes = new Elysia({ prefix: '/api/download' })
       passwordRequired: false,
       accessToken: accessToken.token,
       accessTokenExpiresAt: accessToken.expiresAt.toISOString(),
+      canAdd: transfer.addTokenHash !== null,
       encryptedTitle: transfer.encryptedTitle,
       encryptedTitleIv: transfer.encryptedTitleIv,
-      files: files.map(file => ({
-        id: file.id,
-        encryptedName: file.encryptedName,
-        encryptedNameIv: file.encryptedNameIv,
-        fileIv: file.fileIv,
-        size: file.size,
-        mimeType: file.mimeType
-      }))
+      files: [...files.map(fileOut), ...added.map(addedOut)],
     };
   }, {
     params: t.Object({
@@ -183,9 +187,16 @@ export const downloadRoutes = new Elysia({ prefix: '/api/download' })
     // password-protected" via a 401. The token binds transferId
     // under DOWNLOAD_TOKEN_SECRET, so it cannot be replayed across
     // transfers.
-    const transferRow = await getTransferById(file.transferId);
+    const ownRow = await getTransferById(file.transferId);
     // A deposit has no public download path, whoever knows its IDs.
-    if (!transferRow || transferRow.portalId !== null) {
+    if (!ownRow || ownRow.portalId !== null) {
+      set.status = 404;
+      return { error: 'Transfer has expired' };
+    }
+    // An added file is served under the rules of the transfer it was
+    // added to: gone when that is gone, behind its password.
+    const transferRow = ownRow.parentId ? await getCompletedValidTransfer(ownRow.parentId) : ownRow;
+    if (!transferRow) {
       set.status = 404;
       return { error: 'Transfer has expired' };
     }
@@ -195,7 +206,7 @@ export const downloadRoutes = new Elysia({ prefix: '/api/download' })
       transferRow.passwordHash !== null;
     if (isLiveProtected) {
       const headerToken = request.headers.get('x-transfer-token');
-      if (!headerToken || !(await verifyDownloadToken(headerToken, file.transferId))) {
+      if (!headerToken || !(await verifyDownloadToken(headerToken, transferRow.id))) {
         set.status = 401;
         return { error: 'Password verification required' };
       }
