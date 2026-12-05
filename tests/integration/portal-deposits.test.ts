@@ -117,12 +117,10 @@ describe("depositing", () => {
   });
 
   it("keeps a deposit for the owner's retention period", async () => {
-    const pro = await ownerWithPortal("pro");
-    const max = await ownerWithPortal("max");
+    const { portalId } = await ownerWithPortal("pro");
     const days = (iso: string) => Math.round((new Date(iso).getTime() - Date.now()) / 86_400_000);
 
-    expect(days((await startDeposit(pro.portalId)).body.expiresAt)).toBe(30);
-    expect(days((await startDeposit(max.portalId)).body.expiresAt)).toBe(90);
+    expect(days((await startDeposit(portalId)).body.expiresAt)).toBe(90);
   });
 
   it("gives the depositor the owner's size limits, not anonymous ones", async () => {
@@ -314,7 +312,7 @@ describe("monthly volume across an owner's portals", () => {
       monthlyVolume: { usedBytes: number };
     };
     expect(usage.portalVolume?.usedBytes).toBe(5 * GB);
-    expect(usage.portalVolume?.capBytes).toBe(100 * GB);
+    expect(usage.portalVolume?.capBytes).toBe(500 * GB);
     expect(usage.monthlyVolume.usedBytes).toBe(0);
   });
 });

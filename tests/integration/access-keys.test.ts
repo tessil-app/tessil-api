@@ -189,14 +189,18 @@ describe("what a plan allows", () => {
 
   it("does not count revoked keys, and does not let parallel approvals overshoot", async () => {
     const owner = await person("pro");
-    const pending = await Promise.all(Array.from({ length: 5 }, () => register()));
+    // Registering is limited to ten an hour per source.
+    const pending = await Promise.all(Array.from({ length: 6 }, () => register()));
+    await resetRateLimits();
+    pending.push(...(await Promise.all(Array.from({ length: 6 }, () => register()))));
+    await resetRateLimits();
     const results = await Promise.all(
       pending.map((d) => asPerson(owner.cookie, "POST", "/api/devices/approve", { code: d.pairingCode, permissions: ["transfers:send"] })),
     );
-    expect(results.filter((r) => r.status === 201)).toHaveLength(3);
+    expect(results.filter((r) => r.status === 201)).toHaveLength(10);
 
     const list = (await (await asPerson(owner.cookie, "GET", "/api/devices")).json()) as { maxDevices: number; devices: { id: string }[] };
-    expect(list.maxDevices).toBe(3);
+    expect(list.maxDevices).toBe(10);
     await asPerson(owner.cookie, "DELETE", `/api/devices/${list.devices[0].id}`);
     const next = await register();
     const ok = await asPerson(owner.cookie, "POST", "/api/devices/approve", { code: next.pairingCode, permissions: ["transfers:send"] });
@@ -404,9 +408,10 @@ describe("limits that must hold under pressure", () => {
   it("does not let renewals bring back more keys than the plan includes", async () => {
     const owner = await person("pro");
     const made = [];
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 12; i++) {
+      if (i === 6) await resetRateLimits();
       const d = await register(`key ${i}`);
-      // Lapsed keys do not count, so all six can be approved one after another.
+      // Lapsed keys do not count, so all twelve can be approved one after another.
       await asPerson(owner.cookie, "POST", "/api/devices/approve", { code: d.pairingCode, permissions: ["transfers:send"] });
       await db.update(devices).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(devices.id, d.id));
       made.push(d);
@@ -414,12 +419,12 @@ describe("limits that must hold under pressure", () => {
     const results = await Promise.all(
       made.map((d) => asPerson(owner.cookie, "PATCH", `/api/devices/${d.id}`, { renew: true })),
     );
-    expect(results.filter((r) => r.status === 200)).toHaveLength(3);
-    expect(results.filter((r) => r.status === 409)).toHaveLength(3);
+    expect(results.filter((r) => r.status === 200)).toHaveLength(10);
+    expect(results.filter((r) => r.status === 409)).toHaveLength(2);
     const active = (await db.select().from(devices).where(eq(devices.userId, owner.user.id))).filter(
       (d) => d.expiresAt! > new Date(),
     );
-    expect(active).toHaveLength(3);
+    expect(active).toHaveLength(10);
   });
 
   it("lets an active key be renewed when the plan is full", async () => {
