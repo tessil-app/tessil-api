@@ -6,7 +6,7 @@ Backend API for Tessil - a secure, end-to-end encrypted file sharing service.
 
 ## Status
 
-Active development. `main` is the working trunk and is not yet promoted for general production use.
+In production. [tessil.app](https://tessil.app) runs on this API, deployed from `main`: a merge to `main` deploys. Development continues on branches.
 
 ## Features
 
@@ -124,13 +124,48 @@ bun run auth:smoke        # in another
 
 - `GET /health` - Service health check
 
-## Security Model
+## Security model
 
-Tessil uses a dual-layer security approach:
+This is the server half. The encryption itself is in
+[tessil-web](https://github.com/tessil-app/tessil-web#security-model); the server is built
+so that it never needs a key.
 
-1. **End-to-end encryption**: Files are encrypted in the browser before upload. The encryption key is stored in the URL fragment (after `#`) and never sent to the server.
+### What the API handles
 
-2. **Optional password protection**: An additional server-side access control layer. Passwords are hashed using Argon2id.
+- **Metadata only.** File bytes never pass through the API. The browser uploads to and
+  downloads from object storage with short-lived signed addresses
+  ([`src/routes/upload.routes.ts`](https://github.com/tessil-app/tessil-api/blob/main/src/routes/upload.routes.ts),
+  [`src/routes/download.routes.ts`](https://github.com/tessil-app/tessil-api/blob/main/src/routes/download.routes.ts)).
+- **What is stored.** Every column is in [`src/db/schema.ts`](https://github.com/tessil-app/tessil-api/blob/main/src/db/schema.ts). For a
+  transfer: an ID, creation and expiry times, a download count and limit, and whether it is
+  finished. For a file: the encrypted name, its nonces, its size and the content type the
+  browser reported. Names, titles, and a form's questions and answers arrive encrypted and
+  are stored as they arrive.
+- **No key.** The transfer key lives in the link after the `#` and is never sent. An account
+  with a vault stores each transfer key wrapped under a vault key the server does not have.
+
+### The transfer password
+
+The password is not sent to the server. The browser derives two things from it (Argon2id,
+then HKDF): a verifier, and a key that wraps the transfer key inside the link. The API
+receives only the verifier, stores an Argon2id hash of it, and checks it before it hands out
+download addresses ([`verifyTransferPassword` in `src/services/file.service.ts`](https://github.com/tessil-app/tessil-api/blob/main/src/services/file.service.ts),
+[`src/auth/downloadTokens.ts`](https://github.com/tessil-app/tessil-api/blob/main/src/auth/downloadTokens.ts)). The verifier cannot be
+turned into the wrapping key. So the password does two jobs: it gates downloads here, and it
+locks the key in the link in the browser. Transfers made before this scheme sent the
+password itself; they are still accepted and still hashed.
+
+### What the server could still learn or do
+
+- It sees sizes, counts, times and content types, and, for an account, the email address
+  and sign-in records. Addresses are turned into a keyed fingerprint for rate limiting and
+  are not stored ([`src/auth/ipContextPlugin.ts`](https://github.com/tessil-app/tessil-api/blob/main/src/auth/ipContextPlugin.ts)).
+- It can delete or withhold what it stores. It cannot read it.
+- The API does not serve the website's code. Whoever serves that code could change it; see
+  "What you still have to trust" in the tessil-web README.
+- No independent audit has been done yet.
+
+Report a vulnerability: [SECURITY.md](SECURITY.md).
 
 ## Author
 
