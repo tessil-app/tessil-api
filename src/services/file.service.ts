@@ -835,14 +835,17 @@ export async function getStoredBytes(userId: string, executor: Queryable = db): 
 // owner's whole quota without sending a byte.
 export async function createFileWithinQuota(
   userId: string,
-  quotaBytes: number,
+  /** Null on a plan without a storage quota; the pending limit still holds. */
+  quotaBytes: number | null,
   data: Omit<NewFile, 'id' | 'r2Key' | 'storageType'>,
   pending?: { portalId: string; maxBytes: number } | { parentId: string; maxBytes: number },
 ): Promise<File | null> {
   return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`storage:${userId}`}, 0))`);
-    const used = await getStoredBytes(userId, tx);
-    if (used + data.size > quotaBytes) return null;
+    if (quotaBytes !== null) {
+      const used = await getStoredBytes(userId, tx);
+      if (used + data.size > quotaBytes) return null;
+    }
 
     if (pending && 'parentId' in pending) {
       // Everything others have added to one transfer, finished or not.

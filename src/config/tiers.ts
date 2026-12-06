@@ -60,7 +60,7 @@ function freeCaps(): TierCaps {
     maxPortals: 0,
     maxForms: 0,
     maxDevices: 1,
-    twoWayTransfers: false,
+    twoWayTransfers: true,
   };
 }
 

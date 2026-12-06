@@ -131,8 +131,7 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
 
     const { expiresInHours, password, passwordSalt, maxDownloads, encryptedTitle, encryptedTitleIv, addToken } = body;
 
-    // Letting people with the link add files is for an owned transfer on
-    // a plan that includes it.
+    // Letting people with the link add files is for an owned transfer.
     let addTokenHash: string | null = null;
     if (addToken !== undefined) {
       if (!me || !caps.twoWayTransfers) {
@@ -344,8 +343,10 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
       size,
       mimeType: contentType || 'application/octet-stream',
     };
+    // What others add is held to the transfer's size on every plan.
+    const othersAdd = transfer.parentId !== null && !addition?.own;
     const file =
-      owner && caps.storageBytes !== null
+      owner && (caps.storageBytes !== null || othersAdd)
         ? await createFileWithinQuota(
             owner.id,
             caps.storageBytes,

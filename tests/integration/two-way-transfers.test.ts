@@ -85,10 +85,25 @@ const listing = async (id: string) =>
   (await (await call(null, "GET", `/api/download/transfer/${id}`)).json()) as Listing;
 
 describe("turning it on", () => {
-  it("is refused without the plan and without an account", async () => {
-    const free = await account("free");
-    expect((await send(free.cookie, { addToken: TOKEN })).created.status).toBe(403);
+  it("is refused without an account, and works on a free one", async () => {
     expect((await send(null, { addToken: TOKEN })).created.status).toBe(403);
+    const free = await account("free");
+    const { transferId } = await send(free.cookie, { addToken: TOKEN });
+    expect((await listing(transferId)).canAdd).toBe(true);
+  });
+
+  it("holds what others add to a free transfer to its size", async () => {
+    const free = await account("free");
+    const { transferId } = await send(free.cookie, { addToken: TOKEN });
+    await add(transferId, 700 * 1024 * 1024);
+    const res = await startAddition(transferId);
+    const { transferId: next } = (await res.json()) as { transferId: string };
+    const init = await call(null, "POST", "/api/upload/init-multipart", {
+      transferId: next,
+      size: 400 * 1024 * 1024,
+      ...FILE_FIELDS,
+    });
+    expect(init.status).toBe(413);
   });
 
   it("works when sending on a paid plan", async () => {
@@ -112,14 +127,6 @@ describe("turning it on", () => {
     expect((await startAddition(transferId)).status).toBe(404);
   });
 
-  it("can be switched off, not on, after the plan ends", async () => {
-    const pro = await account();
-    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
-    await db.update(users).set({ tier: "free" }).where(eq(users.id, pro.user.id));
-    const path = `/api/me/transfers/${transferId}/adding`;
-    expect((await call(pro.cookie, "PUT", path, { addToken: OTHER_TOKEN })).status).toBe(403);
-    expect((await call(pro.cookie, "PUT", path, { addToken: null })).status).toBe(204);
-  });
 });
 
 describe("adding files", () => {
@@ -163,22 +170,6 @@ describe("adding files", () => {
     expect((await startAddition(twoWay.transferId, OTHER_TOKEN)).status).toBe(404);
     expect((await startAddition(oneWay.transferId)).status).toBe(404);
     expect((await startAddition("x".repeat(21))).status).toBe(404);
-  });
-
-  it("is refused once the owner's plan no longer includes it", async () => {
-    const pro = await account();
-    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
-    const started = await startAddition(transferId);
-    const addition = ((await started.json()) as { transferId: string }).transferId;
-
-    await db.update(users).set({ tier: "free" }).where(eq(users.id, pro.user.id));
-    expect((await startAddition(transferId)).status).toBe(403);
-    const init = await call(null, "POST", "/api/upload/init-multipart", {
-      transferId: addition,
-      size: 10,
-      ...FILE_FIELDS,
-    });
-    expect(init.status).toBe(403);
   });
 
   it("is refused after the transfer has expired", async () => {
