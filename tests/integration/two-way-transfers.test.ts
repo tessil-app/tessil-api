@@ -308,7 +308,9 @@ describe("email when files are added", () => {
       .where(eq(transfers.id, transferId));
     await add(transferId);
     await add(transferId);
-    // The arrivals above claimed it themselves; wind back again to read the count.
+    // The arrivals above claim it themselves, without being awaited. Let
+    // them land, then wind back again to read the count.
+    await Bun.sleep(100);
     await db
       .update(transfers)
       .set({ addNotifiedAt: new Date(Date.now() - 11 * 60 * 1000) })
@@ -359,5 +361,91 @@ describe("deleting several at once", () => {
 
   it("needs a session", async () => {
     expect((await call(null, "POST", "/api/me/transfers/delete", { ids: ["x".repeat(21)] })).status).toBe(401);
+  });
+});
+
+describe("adding to your own transfer", () => {
+  async function addOwn(cookie: string, parentId: string, size = 2048) {
+    const res = await call(cookie, "POST", `/api/me/transfers/${parentId}/additions`);
+    expect(res.status).toBe(201);
+    const { transferId } = (await res.json()) as { transferId: string };
+    const init = await call(cookie, "POST", "/api/upload/init-multipart", { transferId, size, ...FILE_FIELDS });
+    const { fileId } = (await init.clone().json()) as { fileId: string };
+    if (init.status === 200) expect((await call(cookie, "POST", "/api/upload/complete", { transferId })).status).toBe(200);
+    return { init, transferId, fileId };
+  }
+
+  type Mine = { transfers: { id: string; fileCount: number; totalBytes: number; addedCount: number }[] };
+
+  it("works on a free account, with adding by others off", async () => {
+    const free = await account("free");
+    const { transferId } = await send(free.cookie);
+    const { fileId } = await addOwn(free.cookie, transferId);
+
+    // An ordinary file of the transfer for whoever opens the link.
+    const seen = await listing(transferId);
+    expect(seen.canAdd).toBe(false);
+    expect(seen.files.find((f) => f.id === fileId)).toEqual(expect.not.objectContaining({ added: true }));
+    expect(seen.files).toHaveLength(2);
+
+    const list = (await (await call(free.cookie, "GET", "/api/me/transfers")).json()) as Mine;
+    expect(list.transfers[0]).toMatchObject({ fileCount: 2, totalBytes: 1024 + 2048, addedCount: 0 });
+
+    const url = await call(null, "GET", `/api/download/file/${fileId}/url`);
+    expect(url.status).toBe(200);
+  });
+
+  it("is refused to anyone but the owner, and on a transfer that is gone", async () => {
+    const owner = await account("free");
+    const other = await account("pro");
+    const { transferId } = await send(owner.cookie);
+    const path = `/api/me/transfers/${transferId}/additions`;
+    expect((await call(other.cookie, "POST", path)).status).toBe(404);
+    expect((await call(null, "POST", path)).status).toBe(401);
+
+    await db.update(transfers).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(transfers.id, transferId));
+    expect((await call(owner.cookie, "POST", path)).status).toBe(404);
+  });
+
+  it("stops taking files once the transfer is deleted", async () => {
+    const owner = await account("free");
+    const { transferId } = await send(owner.cookie);
+    const res = await call(owner.cookie, "POST", `/api/me/transfers/${transferId}/additions`);
+    const addition = ((await res.json()) as { transferId: string }).transferId;
+    expect((await call(owner.cookie, "DELETE", `/api/me/transfers/${transferId}`)).status).toBeLessThan(300);
+    const init = await call(owner.cookie, "POST", "/api/upload/init-multipart", { transferId: addition, size: 10, ...FILE_FIELDS });
+    // The addition went with its transfer.
+    expect(init.status).toBe(404);
+  });
+
+  it("counts as the owner's own sending, within their file size", async () => {
+    const free = await account("free");
+    const { transferId } = await send(free.cookie);
+    const tooBig = await addOwn(free.cookie, transferId, 2 * 1024 * 1024 * 1024);
+    expect(tooBig.init.status).toBe(400);
+
+    await addOwn(free.cookie, transferId, 4096);
+    const usage = (await (await call(free.cookie, "GET", "/api/me/usage")).json()) as {
+      monthlyVolume: { usedBytes: number };
+    };
+    expect(usage.monthlyVolume.usedBytes).toBe(1024 + 4096);
+  });
+
+  it("sends no email about files the owner added", async () => {
+    const pro = await account();
+    const { transferId } = await send(pro.cookie, { addToken: TOKEN });
+    await call(pro.cookie, "PUT", `/api/me/transfers/${transferId}/adding`, { notify: true });
+    await addOwn(pro.cookie, transferId);
+    expect(await claimAddNotice(transferId)).toMatchObject({ count: 1 });
+    await db.update(transfers).set({ addNotifiedAt: new Date(Date.now() - 3600_000) }).where(eq(transfers.id, transferId));
+    expect(await transfersOwedAddNotice()).toEqual([]);
+  });
+
+  it("lets the owner remove what they added", async () => {
+    const free = await account("free");
+    const { transferId } = await send(free.cookie);
+    const { fileId } = await addOwn(free.cookie, transferId);
+    expect((await call(free.cookie, "DELETE", `/api/me/transfers/${transferId}/files/${fileId}`)).status).toBeLessThan(300);
+    expect((await listing(transferId)).files).toHaveLength(1);
   });
 });

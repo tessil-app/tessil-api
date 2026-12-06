@@ -635,6 +635,8 @@ export const rateLimiters = {
   // Starting an addition to a transfer that takes files from its link.
   additionPerSource: { prefix: 'addition-source', windowSeconds: HOUR_SECONDS, maxRequests: 10 },
   additionPerTransfer: { prefix: 'addition-transfer', windowSeconds: HOUR_SECONDS, maxRequests: 60 },
+  // An owner adding to their own transfers.
+  meTransferAdd: { prefix: 'me-transfer-add', windowSeconds: HOUR_SECONDS, maxRequests: 60 },
   // A form can be filled in by a whole room on one connection, and a
   // response without files is small, so forms get far more room.
   formPublic: { prefix: 'form-public', windowSeconds: 60, maxRequests: 240 },

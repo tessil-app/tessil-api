@@ -12,7 +12,7 @@ import { logAuthEvent } from "../auth/events";
 import { buildAccountExport, eraseAccount } from "../auth/users";
 import { SESSION_COOKIE_NAME, SESSION_COOKIE_OPTIONS } from "../auth/sessions";
 import { normaliseEmail } from "../auth/tokens";
-import { ADD_TOKEN_BYTES, hashAddToken, getFileMetadataForOwnedTransfer, getStoredBytes, listTransfersForUser, setOwnedTransferAdding, setOwnedTransferTitle, softDeleteOwnedTransfer, softDeleteOwnedTransfers, deleteOwnedTransferFile } from "../services/file.service";
+import { ADD_TOKEN_BYTES, createAddition, getCompletedValidTransfer, hashAddToken, getFileMetadataForOwnedTransfer, getStoredBytes, listTransfersForUser, setOwnedTransferAdding, setOwnedTransferTitle, softDeleteOwnedTransfer, softDeleteOwnedTransfers, deleteOwnedTransferFile } from "../services/file.service";
 import { mailLocale, sendAccountDeletedNotification } from "../services/email.service";
 import {
   checkRateLimit,
@@ -409,6 +409,43 @@ export const meRoutes = new Elysia({ prefix: "/api/me" })
         notify: t.Optional(t.Boolean()),
       }),
     },
+  )
+
+  // Start adding files to a finished transfer of one's own. The files then
+  // go through /api/upload as usual. Any account may; see ADR-0018.
+  .post(
+    "/transfers/:id/additions",
+    async ({ me, params, originRejected, set }) => {
+      if (originRejected) {
+        set.status = 403;
+        return { error: "Forbidden" };
+      }
+      if (!me) {
+        set.status = 401;
+        return { error: "Not authenticated" };
+      }
+      const limit = await checkRateLimit(me.id, rateLimiters.meTransferAdd);
+      if (!limit.allowed) {
+        set.status = 429;
+        set.headers["Retry-After"] = String(limit.resetIn);
+        return { error: "Rate limit exceeded. Try again later." };
+      }
+      const transfer = NANOID_PATTERN.test(params.id) ? await getCompletedValidTransfer(params.id) : null;
+      if (!transfer || transfer.userId !== me.id) {
+        set.status = 404;
+        return { error: "Not found" };
+      }
+      const caps = resolveCaps(me);
+      const addition = await createAddition(transfer, true);
+      set.status = 201;
+      return {
+        transferId: addition.id,
+        expiresAt: addition.expiresAt.toISOString(),
+        maxFileSize: caps.maxFileSize,
+        maxTotalSize: caps.maxTransferSize,
+      };
+    },
+    { params: t.Object({ id: t.String() }) },
   )
 
   // One file out of a finished transfer. The last one takes the transfer with it.

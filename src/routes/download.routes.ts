@@ -21,7 +21,9 @@ const fileOut = (file: File) => ({
   mimeType: file.mimeType,
 });
 // A file someone with the link added says so, and when.
-const addedOut = (file: AddedFile) => ({ ...fileOut(file), added: true, addedAt: file.addedAt.toISOString() });
+// What the owner added later is an ordinary file of the transfer.
+const addedOut = (file: AddedFile) =>
+  file.byOwner ? fileOut(file) : { ...fileOut(file), added: true, addedAt: file.addedAt.toISOString() };
 
 export const downloadRoutes = new Elysia({ prefix: '/api/download' })
   .use(ipContextPlugin)

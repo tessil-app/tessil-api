@@ -56,12 +56,20 @@ async function depositTarget(portalId: string): Promise<{ owner: User } | null> 
 
 // The account an addition is stored for, or null when its transfer is
 // gone, no longer takes files, or its owner's plan no longer includes that.
-async function additionTarget(parentId: string): Promise<{ owner: User } | null> {
-  const parent = await getValidTransfer(parentId);
-  if (!parent || !parent.isCompleted || parent.addTokenHash === null || parent.userId === null) return null;
+// Whose transfer an addition goes into, while it may. The owner's own
+// additions need no plan and no switch; those of others need both.
+async function additionTarget(addition: {
+  parentId: string | null;
+  addedByOwner: boolean;
+}): Promise<{ owner: User; own: boolean } | null> {
+  if (!addition.parentId) return null;
+  const parent = await getValidTransfer(addition.parentId);
+  if (!parent || !parent.isCompleted || parent.userId === null) return null;
   const owner = await findUserById(parent.userId);
-  if (!owner || owner.deletedAt || !resolveCaps(owner).twoWayTransfers) return null;
-  return { owner };
+  if (!owner || owner.deletedAt) return null;
+  if (addition.addedByOwner) return { owner, own: true };
+  if (parent.addTokenHash === null || !resolveCaps(owner).twoWayTransfers) return null;
+  return { owner, own: false };
 }
 
 function decodeBase64Url(input: string): Uint8Array | null {
@@ -257,7 +265,7 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
     // calling. A deposit counts against its portal's owner; an ownerless
     // transfer gets anonymous limits even when a paying user is signed in,
     // or paid size caps would apply to bytes no storage quota accounts for.
-    const addition = transfer.parentId ? await additionTarget(transfer.parentId) : null;
+    const addition = transfer.parentId ? await additionTarget(transfer) : null;
     if (transfer.parentId && !addition) {
       set.status = 403;
       return { error: 'This transfer is not accepting files right now.', code: 'transfer_not_accepting' };
@@ -269,6 +277,8 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
     }
     const owner = deposit ? deposit.owner : transfer.userId === null ? null : me;
     const caps = resolveCaps(owner);
+    // What outsiders send counts as intake. What the owner adds is sending.
+    const intake = deposit !== null && !addition?.own ? deposit : null;
 
     // Tier-aware file size cap.
     if (size > caps.maxFileSize) {
@@ -302,12 +312,12 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
     // upload counts against one monthly volume for all of the owner's
     // portals, sized like the owner's own, so links cannot be used to
     // push unlimited bytes through by uploading and aborting.
-    const volumeLimit = deposit
-      ? await checkVolumeLimit(deposit.owner.id, portalIntakeVolume(caps.monthlyVolumeBytes, size))
+    const volumeLimit = intake
+      ? await checkVolumeLimit(intake.owner.id, portalIntakeVolume(caps.monthlyVolumeBytes, size))
       : await checkAuthedOrIpVolumeLimit(owner?.id, ipContext, volumeConfig);
     const releaseVolume = () =>
-      deposit
-        ? releaseVolumeLimit(deposit.owner.id, portalIntakeVolume(0, 0), size)
+      intake
+        ? releaseVolumeLimit(intake.owner.id, portalIntakeVolume(0, 0), size)
         : releaseAuthedOrIpVolumeLimit(owner?.id, ipContext, volumeConfig, size);
     if (!volumeLimit.allowed) {
       set.status = 429;
@@ -337,7 +347,9 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
             caps.storageBytes,
             fileData,
             transfer.parentId
-              ? { parentId: transfer.parentId, maxBytes: caps.maxTransferSize }
+              ? addition?.own
+                ? undefined
+                : { parentId: transfer.parentId, maxBytes: caps.maxTransferSize }
               : deposit
                 ? { portalId: transfer.portalId!, maxBytes: caps.maxTransferSize }
                 : undefined,
@@ -502,7 +514,12 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
     if (await deleteFileById(file.id)) {
       if (transfer.parentId) {
         const parent = await getTransferById(transfer.parentId);
-        if (parent?.userId) await releaseVolumeLimit(parent.userId, portalIntakeVolume(0, 0), file.size);
+        if (parent?.userId && transfer.addedByOwner) {
+          const own = { ...rateLimiters.monthlyUploadVolume, maxBytes: 0, increment: 0 };
+          await releaseAuthedOrIpVolumeLimit(parent.userId, ipContext, own, file.size);
+        } else if (parent?.userId) {
+          await releaseVolumeLimit(parent.userId, portalIntakeVolume(0, 0), file.size);
+        }
       } else if (transfer.portalId) {
         // A portal deleted meanwhile has nobody left to refund.
         const portal = await getPortal(transfer.portalId);
@@ -595,7 +612,7 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
     }
 
     // An addition is only worth finishing while its transfer still takes files.
-    if (transfer.parentId && !(await additionTarget(transfer.parentId))) {
+    if (transfer.parentId && !(await additionTarget(transfer))) {
       set.status = 403;
       return { error: 'This transfer is not accepting files right now.', code: 'transfer_not_accepting' };
     }
@@ -630,7 +647,7 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
     }
     logCompletedTransfer(transfer).catch(() => {}); // fire-and-forget, never blocks response
     if (transfer.portalId) void notifyOfDelivery(transfer.portalId);
-    if (transfer.parentId) void notifyOfAddition(transfer.parentId);
+    if (transfer.parentId && !transfer.addedByOwner) void notifyOfAddition(transfer.parentId);
 
     return {
       success: true,

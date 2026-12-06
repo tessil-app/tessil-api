@@ -58,6 +58,8 @@ export const transfers = pgTable('transfers', {
   // Set on an addition: files someone with the link added to the transfer
   // named here. An addition has no owner and expires with its parent.
   parentId: varchar('parent_id', { length: 21 }),
+  // On an addition: the transfer's owner added it, not someone with the link.
+  addedByOwner: boolean('added_by_owner').default(false).notNull(),
   // The owner asked for an email when files are added, and when the last one went.
   notifyOnAdd: boolean('notify_on_add').default(false).notNull(),
   addNotifiedAt: timestamp('add_notified_at', { withTimezone: true }),

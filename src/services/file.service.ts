@@ -95,10 +95,14 @@ export async function setOwnedTransferAdding(
 // An addition: files someone with the link adds to a finished transfer.
 // Like a deposit it is a transfer of its own with no owner, so uploading
 // works as it always does. It ends when its parent does.
-export async function createAddition(parent: Pick<Transfer, 'id' | 'expiresAt'>): Promise<Transfer> {
+export async function createAddition(
+  parent: Pick<Transfer, 'id' | 'expiresAt'>,
+  byOwner = false,
+): Promise<Transfer> {
   const [transfer] = await db.insert(transfers).values({
     id: nanoid(),
     parentId: parent.id,
+    addedByOwner: byOwner,
     expiresAt: parent.expiresAt,
     isCompleted: false,
   }).returning();
@@ -140,6 +144,7 @@ export async function claimAddNotice(
         and(
           eq(transfers.parentId, parentId),
           eq(transfers.isCompleted, true),
+          eq(transfers.addedByOwner, false),
           sql`${transfers.completedAt} > ${new Date(row.prev).toISOString()}::timestamptz`,
         ),
       );
@@ -162,7 +167,8 @@ export async function transfersOwedAddNotice(): Promise<string[]> {
       AND p.add_notified_at < now() - ${ADD_NOTICE_INTERVAL}
       AND EXISTS (
         SELECT 1 FROM transfers a
-        WHERE a.parent_id = p.id AND a.is_completed AND a.completed_at > p.add_notified_at
+        WHERE a.parent_id = p.id AND a.is_completed AND NOT a.added_by_owner
+          AND a.completed_at > p.add_notified_at
       )
   `);
   return [...rows].map((r) => r.id);
@@ -170,12 +176,19 @@ export async function transfersOwedAddNotice(): Promise<string[]> {
 
 export interface AddedFile extends File {
   addedAt: Date;
+  /** The transfer's owner added it. It is then an ordinary file of the transfer. */
+  byOwner: boolean;
 }
 
 /** Files of the finished additions to a transfer, oldest first. */
 export async function getAddedFiles(parentId: string): Promise<AddedFile[]> {
   const rows = await db
-    .select({ file: files, completedAt: transfers.completedAt, createdAt: transfers.createdAt })
+    .select({
+      file: files,
+      completedAt: transfers.completedAt,
+      createdAt: transfers.createdAt,
+      byOwner: transfers.addedByOwner,
+    })
     .from(files)
     .innerJoin(transfers, eq(transfers.id, files.transferId))
     .where(
@@ -187,7 +200,7 @@ export async function getAddedFiles(parentId: string): Promise<AddedFile[]> {
       ),
     )
     .orderBy(transfers.createdAt, files.createdAt);
-  return rows.map((r) => ({ ...r.file, addedAt: r.completedAt ?? r.createdAt }));
+  return rows.map((r) => ({ ...r.file, addedAt: r.completedAt ?? r.createdAt, byOwner: r.byOwner }));
 }
 
 // Owner-scoped title update. Returns true on success, false when
@@ -525,7 +538,20 @@ export async function listTransfersForUser(
       addedCount: sql<number>`(
         select count(*) from files af
         join transfers ad on ad.id = af.transfer_id
-        where ad.parent_id = "transfers"."id" and ad.is_completed = true
+        where ad.parent_id = "transfers"."id" and ad.is_completed = true and ad.added_by_owner = false
+          and ad.is_deleted = false and af.is_deleted = false
+      )`,
+      // What the owner added later counts as the transfer's own.
+      ownAddedCount: sql<number>`(
+        select count(*) from files af
+        join transfers ad on ad.id = af.transfer_id
+        where ad.parent_id = "transfers"."id" and ad.is_completed = true and ad.added_by_owner = true
+          and ad.is_deleted = false and af.is_deleted = false
+      )`,
+      ownAddedBytes: sql<number>`(
+        select coalesce(sum(af.size), 0) from files af
+        join transfers ad on ad.id = af.transfer_id
+        where ad.parent_id = "transfers"."id" and ad.is_completed = true and ad.added_by_owner = true
           and ad.is_deleted = false and af.is_deleted = false
       )`,
       fileCount: sql<number>`coalesce(count(${files.id}) filter (where ${files.isDeleted} = false), 0)`,
@@ -553,8 +579,8 @@ export async function listTransfersForUser(
     notifyOnAdd: r.notifyOnAdd,
     addedCount: Number(r.addedCount ?? 0),
     // postgres.js returns bigint aggregates as strings — coerce explicitly
-    fileCount: Number(r.fileCount ?? 0),
-    totalBytes: Number(r.totalBytes ?? 0),
+    fileCount: Number(r.fileCount ?? 0) + Number(r.ownAddedCount ?? 0),
+    totalBytes: Number(r.totalBytes ?? 0) + Number(r.ownAddedBytes ?? 0),
   }));
 }
 
@@ -612,7 +638,7 @@ export async function getFileMetadataForOwnedTransfer(
       encryptedNameIv: f.encryptedNameIv,
       size: Number(f.size),
       mimeType: f.mimeType,
-      addedAt: f.addedAt.toISOString(),
+      ...(f.byOwner ? {} : { addedAt: f.addedAt.toISOString() }),
     })),
   ];
 }
