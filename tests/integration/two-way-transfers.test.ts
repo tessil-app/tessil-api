@@ -436,6 +436,15 @@ describe("adding to your own transfer", () => {
     expect(usage.monthlyVolume.usedBytes).toBe(1024 + 4096);
   });
 
+  it("keeps the whole transfer within the plan's size", async () => {
+    const free = await account("free");
+    const { transferId } = await send(free.cookie, {}, 600 * 1024 * 1024);
+    expect((await addOwn(free.cookie, transferId, 300 * 1024 * 1024)).init.status).toBe(200);
+    const over = await addOwn(free.cookie, transferId, 300 * 1024 * 1024);
+    expect(over.init.status).toBe(400);
+    expect(((await over.init.json()) as { code: string }).code).toBe("transfer_too_large");
+  });
+
   it("sends no email about files the owner added", async () => {
     const pro = await account();
     const { transferId } = await send(pro.cookie, { addToken: TOKEN });

@@ -895,6 +895,25 @@ export async function getFilesByTransferId(transferId: string): Promise<File[]> 
     );
 }
 
+/** A transfer's own files plus all its owner added later, finished or not. */
+export async function getOwnTotalSize(parentId: string): Promise<number> {
+  const [row] = await db
+    .select({ total: sql<number>`coalesce(sum(${files.size}), 0)` })
+    .from(files)
+    .innerJoin(transfers, eq(transfers.id, files.transferId))
+    .where(
+      and(
+        or(
+          eq(transfers.id, parentId),
+          and(eq(transfers.parentId, parentId), eq(transfers.addedByOwner, true)),
+        ),
+        eq(transfers.isDeleted, false),
+        eq(files.isDeleted, false),
+      ),
+    );
+  return Number(row?.total ?? 0);
+}
+
 export async function getTransferTotalSize(transferId: string): Promise<number> {
   const [row] = await db
     .select({

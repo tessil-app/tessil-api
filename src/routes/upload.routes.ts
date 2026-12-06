@@ -1,5 +1,5 @@
 import { Elysia, t } from 'elysia';
-import { ADD_TOKEN_BYTES, hashAddToken, createTransfer, completeTransfer, abortTransfer, logCompletedTransfer, createFile, createFileWithinQuota, deleteFileById, getFileById, getTransferTotalSize, getValidTransfer, getTransferById, getFilesByTransferId, removeStoredFiles, setFileUploadId } from '../services/file.service';
+import { ADD_TOKEN_BYTES, hashAddToken, createTransfer, completeTransfer, abortTransfer, logCompletedTransfer, createFile, createFileWithinQuota, deleteFileById, getFileById, getOwnTotalSize, getTransferTotalSize, getValidTransfer, getTransferById, getFilesByTransferId, removeStoredFiles, setFileUploadId } from '../services/file.service';
 import {
   completeMultipartUpload,
   headObject,
@@ -291,7 +291,11 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
     }
 
     // Tier-aware total-transfer cap.
-    const currentTotal = await getTransferTotalSize(transferId);
+    // The owner's additions share the size limit of the transfer they join.
+    const currentTotal =
+      addition?.own && transfer.parentId
+        ? await getOwnTotalSize(transfer.parentId)
+        : await getTransferTotalSize(transferId);
     if (exceedsTotalLimit(currentTotal, size, caps.maxTransferSize)) {
       set.status = 400;
       return {
