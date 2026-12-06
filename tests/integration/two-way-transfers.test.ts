@@ -391,6 +391,11 @@ describe("adding to your own transfer", () => {
     const list = (await (await call(free.cookie, "GET", "/api/me/transfers")).json()) as Mine;
     expect(list.transfers[0]).toMatchObject({ fileCount: 2, totalBytes: 1024 + 2048, addedCount: 0 });
 
+    const one = await call(free.cookie, "GET", `/api/me/transfers/${transferId}`);
+    expect(((await one.json()) as { transfer: Mine["transfers"][0] }).transfer).toMatchObject({ id: transferId, fileCount: 2 });
+    const stranger = await account("free");
+    expect((await call(stranger.cookie, "GET", `/api/me/transfers/${transferId}`)).status).toBe(404);
+
     const url = await call(null, "GET", `/api/download/file/${fileId}/url`);
     expect(url.status).toBe(200);
   });

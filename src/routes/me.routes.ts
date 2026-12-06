@@ -166,6 +166,32 @@ export const meRoutes = new Elysia({ prefix: "/api/me" })
     },
   )
 
+  // One transfer, as the list gives it. For the transfer's own page.
+  .get(
+    "/transfers/:id",
+    async ({ me, params, set }) => {
+      if (!me) {
+        set.status = 401;
+        return { error: "Not authenticated" };
+      }
+      const listLimit = await checkRateLimit(me.id, rateLimiters.meTransfersList);
+      if (!listLimit.allowed) {
+        set.status = 429;
+        set.headers["Retry-After"] = String(listLimit.resetIn);
+        return { error: "Rate limit exceeded. Try again later." };
+      }
+      const [transfer] = NANOID_PATTERN.test(params.id)
+        ? await listTransfersForUser(me.id, null, 1, undefined, params.id)
+        : [];
+      if (!transfer) {
+        set.status = 404;
+        return { error: "Not found" };
+      }
+      return { transfer };
+    },
+    { params: t.Object({ id: t.String() }) },
+  )
+
   // Per-file metadata for an owned transfer (encrypted filename + IV +
   // size + mime). Used by the dashboard to decrypt filenames after the
   // vault key has unwrapped K_transfer client-side. Not-owned /

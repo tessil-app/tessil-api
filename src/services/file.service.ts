@@ -510,12 +510,15 @@ export async function listTransfersForUser(
   limit: number,
   /** Only what this access key sent. */
   deviceId?: string,
+  /** Only this one. */
+  onlyId?: string,
 ): Promise<OwnedTransferSummary[]> {
   const whereClauses = [
     eq(transfers.userId, userId),
     eq(transfers.isDeleted, false),
     // Deposits sent to the account's portals are not its transfers.
     ...(deviceId ? [eq(transfers.deviceId, deviceId)] : []),
+    ...(onlyId ? [eq(transfers.id, onlyId)] : []),
   ];
   if (cursor) {
     whereClauses.push(lt(transfers.createdAt, cursor));
