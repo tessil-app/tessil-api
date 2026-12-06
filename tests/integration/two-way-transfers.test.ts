@@ -446,6 +446,29 @@ describe("adding to your own transfer", () => {
     expect(await transfersOwedAddNotice()).toEqual([]);
   });
 
+  it("gives the owner download links that spend none of the transfer's downloads", async () => {
+    const owner = await account("free");
+    const other = await account("free");
+    const { transferId, fileId } = await send(owner.cookie, { maxDownloads: 1 });
+    const added = await addOwn(owner.cookie, transferId);
+    const url = (id: string, file: string) => `/api/me/transfers/${id}/files/${file}/url`;
+
+    for (const file of [fileId, added.fileId, fileId]) {
+      const res = await call(owner.cookie, "GET", url(transferId, file));
+      expect(res.status).toBe(200);
+      expect(typeof ((await res.json()) as { downloadUrl: string }).downloadUrl).toBe("string");
+    }
+    expect((await call(other.cookie, "GET", url(transferId, fileId))).status).toBe(404);
+    expect((await call(null, "GET", url(transferId, fileId))).status).toBe(401);
+    // The one download the transfer allows is still there for the recipient.
+    expect((await call(null, "GET", `/api/download/file/${fileId}/url`)).status).toBe(200);
+
+    const mine = await send(other.cookie);
+    expect((await call(owner.cookie, "GET", url(transferId, mine.fileId))).status).toBe(404);
+    await db.update(transfers).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(transfers.id, transferId));
+    expect((await call(owner.cookie, "GET", url(transferId, fileId))).status).toBe(404);
+  });
+
   it("lets the owner remove what they added", async () => {
     const free = await account("free");
     const { transferId } = await send(free.cookie);

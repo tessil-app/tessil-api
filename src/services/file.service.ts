@@ -597,8 +597,37 @@ export interface OwnedTransferFileMetadata {
   encryptedNameIv: string;
   size: number;
   mimeType: string | null;
+  fileIv: string;
   /** Set on a file someone with the link added: when it arrived. */
   addedAt?: string;
+}
+
+/**
+ * A file of a live transfer the account owns, or of an addition to it.
+ * For the owner's own download, which spends none of the transfer's.
+ */
+export async function getOwnedLiveFile(
+  userId: string,
+  transferId: string,
+  fileId: string,
+): Promise<{ file: File; expiresAt: Date } | null> {
+  const transfer = await getCompletedValidTransfer(transferId);
+  if (!transfer || transfer.userId !== userId) return null;
+  const [row] = await db
+    .select({ file: files })
+    .from(files)
+    .innerJoin(transfers, eq(transfers.id, files.transferId))
+    .where(
+      and(
+        eq(files.id, fileId),
+        eq(files.isDeleted, false),
+        eq(transfers.isDeleted, false),
+        eq(transfers.isCompleted, true),
+        or(eq(transfers.id, transferId), eq(transfers.parentId, transferId)),
+      ),
+    )
+    .limit(1);
+  return row ? { file: row.file, expiresAt: transfer.expiresAt } : null;
 }
 
 export async function getFileMetadataForOwnedTransfer(
@@ -622,6 +651,7 @@ export async function getFileMetadataForOwnedTransfer(
       encryptedNameIv: files.encryptedNameIv,
       size: files.size,
       mimeType: files.mimeType,
+      fileIv: files.fileIv,
     })
     .from(files)
     .where(and(eq(files.transferId, transferId), eq(files.isDeleted, false)));
@@ -634,6 +664,7 @@ export async function getFileMetadataForOwnedTransfer(
       encryptedNameIv: r.encryptedNameIv,
       size: Number(r.size),
       mimeType: r.mimeType,
+      fileIv: r.fileIv,
     })),
     ...added.map((f) => ({
       id: f.id,
@@ -641,6 +672,7 @@ export async function getFileMetadataForOwnedTransfer(
       encryptedNameIv: f.encryptedNameIv,
       size: Number(f.size),
       mimeType: f.mimeType,
+      fileIv: f.fileIv,
       ...(f.byOwner ? {} : { addedAt: f.addedAt.toISOString() }),
     })),
   ];
