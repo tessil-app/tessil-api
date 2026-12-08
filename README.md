@@ -110,10 +110,6 @@ bun run auth:smoke        # in another
 - `POST /api/upload/complete` - Mark a transfer as complete
 - `POST /api/upload/abort` - Abort an in-progress transfer
 
-### Validate
-
-- `POST /api/validate` - Validate file type by magic bytes
-
 ### Download
 
 - `GET /api/download/transfer/:id` - Get transfer metadata

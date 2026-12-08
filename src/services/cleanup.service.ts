@@ -2,7 +2,7 @@ import { purgeDeadDevices } from "./device.service";
 import { lt, or, and, isNotNull } from 'drizzle-orm';
 import { getExpiredTransfers, getAbandonedTransfers, getSoftDeletedTransfers, deleteExpiredTransfer, abortTransfer, markOrphanedDepositsDeleted, purgeOwnerDeletedTransfer } from './file.service';
 import { db } from '../db';
-import { authEvents, magicLinkTokens, sessions } from '../db/schema';
+import { authEvents, billingEvents, magicLinkTokens, sessions } from '../db/schema';
 import { rotateSalts } from './saltService';
 
 export async function cleanupExpiredTransfers(): Promise<number> {
@@ -53,6 +53,16 @@ export async function cleanupSoftDeletedTransfers(): Promise<number> {
   }
 
   return count;
+}
+
+// Payment events: 90 days.
+export async function cleanupBillingEvents(): Promise<number> {
+  const cutoff = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+  const rows = await db
+    .delete(billingEvents)
+    .where(lt(billingEvents.receivedAt, cutoff))
+    .returning({ id: billingEvents.id });
+  return rows.length;
 }
 
 // Auth-related purges.
@@ -131,6 +141,12 @@ export function startCleanupJob(): void {
       }
     } catch (err) {
       console.error('[cleanup] Auth purge failed:', err);
+    }
+    try {
+      const billing = await cleanupBillingEvents();
+      if (billing > 0) console.log(`[cleanup] Billing: ${billing} events purged`);
+    } catch (err) {
+      console.error('[cleanup] Billing purge failed:', err);
     }
     try {
       const salt = await rotateSalts();

@@ -15,7 +15,6 @@ import { deviceRoutes } from "./routes/device.routes";
 import { formTemplateRoutes } from "./routes/formTemplate.routes";
 import { portalRoutes } from "./routes/portal.routes";
 import { uploadRoutes } from "./routes/upload.routes";
-import { validateRoutes } from "./routes/validate.routes";
 import { vaultRoutes } from "./routes/vault.routes";
 
 export function createApp() {
@@ -86,6 +85,5 @@ export function createApp() {
     .use(vaultRoutes)
     .use(portalRoutes)
     .use(formTemplateRoutes)
-    .use(deviceRoutes)
-    .use(validateRoutes);
+    .use(deviceRoutes);
 }

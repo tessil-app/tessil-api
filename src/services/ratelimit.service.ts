@@ -584,7 +584,6 @@ const HOUR_SECONDS = 60 * 60;
 
 export const rateLimiters = {
   // Per-minute limits
-  validate: { prefix: 'validate', windowSeconds: 60, maxRequests: env.RATE_LIMIT_VALIDATE_PER_MINUTE },
   upload: { prefix: 'upload', windowSeconds: 60, maxRequests: env.RATE_LIMIT_UPLOADS_PER_MINUTE },
   download: { prefix: 'download', windowSeconds: 60, maxRequests: env.RATE_LIMIT_DOWNLOADS_PER_MINUTE },
   password: { prefix: 'password', windowSeconds: 60, maxRequests: 5 },
