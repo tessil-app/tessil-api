@@ -104,11 +104,6 @@ describe("creating a portal", () => {
     expect(await db.select().from(portals).where(eq(portals.ownerId, user.id))).toHaveLength(3);
   });
 
-  it("gives the higher plan more portals", async () => {
-    const { cookie } = await account("max");
-    for (let i = 0; i < 4; i++) await createOne(cookie);
-  });
-
   it("rejects blobs that are too small or too large", async () => {
     const { cookie } = await account("pro");
     const tiny = await call(cookie, "POST", "", { id: newId(), publicBundle: b64(new Uint8Array(10)), sealedKeys: SEALED, depositToken: TOKEN });

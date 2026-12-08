@@ -12,7 +12,8 @@ import { logAuthEvent } from "../auth/events";
 import { buildAccountExport, eraseAccount } from "../auth/users";
 import { SESSION_COOKIE_NAME, SESSION_COOKIE_OPTIONS } from "../auth/sessions";
 import { normaliseEmail } from "../auth/tokens";
-import { getFileMetadataForOwnedTransfer, getStoredBytes, listTransfersForUser, setOwnedTransferTitle, softDeleteOwnedTransfer, deleteOwnedTransferFile } from "../services/file.service";
+import { getPresignedDownloadUrl } from "../services/r2.service";
+import { ADD_TOKEN_BYTES, createAddition, getOwnedLiveFile, getCompletedValidTransfer, hashAddToken, getFileMetadataForOwnedTransfer, getStoredBytes, listTransfersForUser, setOwnedTransferAdding, setOwnedTransferTitle, softDeleteOwnedTransfer, softDeleteOwnedTransfers, deleteOwnedTransferFile } from "../services/file.service";
 import { mailLocale, sendAccountDeletedNotification } from "../services/email.service";
 import {
   checkRateLimit,
@@ -166,6 +167,32 @@ export const meRoutes = new Elysia({ prefix: "/api/me" })
     },
   )
 
+  // One transfer, as the list gives it. For the transfer's own page.
+  .get(
+    "/transfers/:id",
+    async ({ me, params, set }) => {
+      if (!me) {
+        set.status = 401;
+        return { error: "Not authenticated" };
+      }
+      const listLimit = await checkRateLimit(me.id, rateLimiters.meTransfersList);
+      if (!listLimit.allowed) {
+        set.status = 429;
+        set.headers["Retry-After"] = String(listLimit.resetIn);
+        return { error: "Rate limit exceeded. Try again later." };
+      }
+      const [transfer] = NANOID_PATTERN.test(params.id)
+        ? await listTransfersForUser(me.id, null, 1, undefined, params.id)
+        : [];
+      if (!transfer) {
+        set.status = 404;
+        return { error: "Not found" };
+      }
+      return { transfer };
+    },
+    { params: t.Object({ id: t.String() }) },
+  )
+
   // Per-file metadata for an owned transfer (encrypted filename + IV +
   // size + mime). Used by the dashboard to decrypt filenames after the
   // vault key has unwrapped K_transfer client-side. Not-owned /
@@ -310,6 +337,175 @@ export const meRoutes = new Elysia({ prefix: "/api/me" })
       set.status = 204;
       return null;
     },
+  )
+
+  // Several transfers at once, for the list's "delete selected".
+  .post(
+    "/transfers/delete",
+    async ({ me, body, ipContext, originRejected, request, set }) => {
+      if (originRejected) {
+        set.status = 403;
+        return { error: "Forbidden" };
+      }
+      if (!me) {
+        set.status = 401;
+        return { error: "Not authenticated" };
+      }
+      const deleteLimit = await checkRateLimit(me.id, rateLimiters.meTransfersDelete);
+      if (!deleteLimit.allowed) {
+        set.status = 429;
+        set.headers["Retry-After"] = String(deleteLimit.resetIn);
+        return { error: "Rate limit exceeded. Try again later." };
+      }
+      const ids = [...new Set(body.ids)].filter((id) => NANOID_PATTERN.test(id));
+      // IDs that are not theirs or already gone are left out, not reported.
+      const deleted = await softDeleteOwnedTransfers(me.id, ids);
+      for (const _ of deleted) {
+        await logAuthEvent({
+          eventType: "transfer_deleted",
+          userId: me.id,
+          email: me.email,
+          ipContext,
+          userAgent: request.headers.get("user-agent"),
+        });
+      }
+      return { deleted };
+    },
+    {
+      body: t.Object({ ids: t.Array(t.String({ maxLength: 21 }), { minItems: 1, maxItems: 50 }) }),
+    },
+  )
+
+  // Lets people with the link add files (a token), or stops that (null),
+  // and sets whether the owner is emailed when they do.
+  .put(
+    "/transfers/:id/adding",
+    async ({ me, params, body, originRejected, set }) => {
+      if (originRejected) {
+        set.status = 403;
+        return { error: "Forbidden" };
+      }
+      if (!me) {
+        set.status = 401;
+        return { error: "Not authenticated" };
+      }
+      const limit = await checkRateLimit(me.id, rateLimiters.meTransferTitle);
+      if (!limit.allowed) {
+        set.status = 429;
+        set.headers["Retry-After"] = String(limit.resetIn);
+        return { error: "Rate limit exceeded. Try again later." };
+      }
+      if (!NANOID_PATTERN.test(params.id)) {
+        set.status = 404;
+        return { error: "Not found" };
+      }
+      let hash: string | null | undefined = body.addToken === null ? null : undefined;
+      if (typeof body.addToken === "string") {
+        // Turning it off is always allowed; turning it on needs the plan.
+        if (!resolveCaps(me).twoWayTransfers) {
+          set.status = 403;
+          return {
+            error: "Your plan does not include transfers that others can add to.",
+            code: "two_way_not_in_plan",
+            upgradeUrl: "/pricing",
+          };
+        }
+        const bytes = /^[A-Za-z0-9_-]+$/.test(body.addToken)
+          ? new Uint8Array(Buffer.from(body.addToken, "base64url"))
+          : null;
+        if (!bytes || bytes.length !== ADD_TOKEN_BYTES) {
+          set.status = 400;
+          return { error: "addToken must be 32 bytes (base64url)." };
+        }
+        hash = hashAddToken(bytes);
+      }
+      if (hash === undefined && body.notify === undefined) {
+        set.status = 400;
+        return { error: "Nothing to change." };
+      }
+      if (!(await setOwnedTransferAdding(me.id, params.id, { addTokenHash: hash, notifyOnAdd: body.notify }))) {
+        set.status = 404;
+        return { error: "Not found" };
+      }
+      set.status = 204;
+      return null;
+    },
+    {
+      body: t.Object({
+        addToken: t.Optional(t.Union([t.String({ maxLength: 64 }), t.Null()])),
+        notify: t.Optional(t.Boolean()),
+      }),
+    },
+  )
+
+  // Start adding files to a finished transfer of one's own. The files then
+  // go through /api/upload as usual. Any account may; see ADR-0018.
+  .post(
+    "/transfers/:id/additions",
+    async ({ me, params, originRejected, set }) => {
+      if (originRejected) {
+        set.status = 403;
+        return { error: "Forbidden" };
+      }
+      if (!me) {
+        set.status = 401;
+        return { error: "Not authenticated" };
+      }
+      const limit = await checkRateLimit(me.id, rateLimiters.meTransferAdd);
+      if (!limit.allowed) {
+        set.status = 429;
+        set.headers["Retry-After"] = String(limit.resetIn);
+        return { error: "Rate limit exceeded. Try again later." };
+      }
+      const transfer = NANOID_PATTERN.test(params.id) ? await getCompletedValidTransfer(params.id) : null;
+      if (!transfer || transfer.userId !== me.id) {
+        set.status = 404;
+        return { error: "Not found" };
+      }
+      const caps = resolveCaps(me);
+      const addition = await createAddition(transfer, true);
+      set.status = 201;
+      return {
+        transferId: addition.id,
+        expiresAt: addition.expiresAt.toISOString(),
+        maxFileSize: caps.maxFileSize,
+        maxTotalSize: caps.maxTransferSize,
+      };
+    },
+    { params: t.Object({ id: t.String() }) },
+  )
+
+  // A download link for the owner. It spends none of the transfer's
+  // downloads and needs no password: the session proves ownership.
+  .get(
+    "/transfers/:id/files/:fileId/url",
+    async ({ me, params, set }) => {
+      if (!me) {
+        set.status = 401;
+        return { error: "Not authenticated" };
+      }
+      const limit = await checkRateLimit(me.id, rateLimiters.meTransferDownload);
+      if (!limit.allowed) {
+        set.status = 429;
+        set.headers["Retry-After"] = String(limit.resetIn);
+        return { error: "Rate limit exceeded. Try again later." };
+      }
+      const found =
+        NANOID_PATTERN.test(params.id) && NANOID_PATTERN.test(params.fileId)
+          ? await getOwnedLiveFile(me.id, params.id, params.fileId)
+          : null;
+      if (!found) {
+        set.status = 404;
+        return { error: "Not found" };
+      }
+      const presigned = await getPresignedDownloadUrl(found.file.r2Key, found.expiresAt);
+      return {
+        downloadUrl: presigned.url,
+        expiresAt: presigned.expiresAt.toISOString(),
+        size: Number(found.file.size),
+      };
+    },
+    { params: t.Object({ id: t.String(), fileId: t.String() }) },
   )
 
   // One file out of a finished transfer. The last one takes the transfer with it.

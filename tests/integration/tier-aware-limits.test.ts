@@ -3,7 +3,7 @@
 // Verifies:
 //   - Anonymous links last up to 72h and a free account's up to 168h;
 //     anything else is a 400 with `expiry_not_allowed_for_tier`.
-//   - Pro accepts the longer-retention options (168h / 336h / 720h).
+//   - Pro accepts the longer-retention options, up to 2160h (90 days).
 //   - `/api/me/usage` returns tier-resolved caps and the correct shape
 //     for both Free and Pro.
 //
@@ -204,29 +204,26 @@ describe("GET /api/me/usage", () => {
     const body = (await res.json()) as UsageResponse;
 
     expect(body.tier).toBe("pro");
-    expect(body.monthlyVolume.capBytes).toBe(100 * GB);
+    expect(body.monthlyVolume.capBytes).toBe(500 * GB);
     expect(body.dailyTransfers.cap).toBe(100);
     expect(body.caps.maxFileSize).toBe(5 * GB);
     expect(body.caps.maxTransferSize).toBe(10 * GB);
     expect(body.caps.allowedExpiryHours).toContain(168);
     expect(body.caps.allowedExpiryHours).toContain(720);
-    expect(body.caps.allowedExpiryHours).not.toContain(2160);
+    expect(body.caps.allowedExpiryHours).toContain(2160);
     expect(body.storage).toEqual({ usedBytes: 0, quotaBytes: 20 * GB });
   });
 
-  it("returns the higher plan's storage and retention when tier='max'", async () => {
+  it("gives the former second plan the same caps as Pro", async () => {
     const { user, cookie } = await createAuthedUser();
+    await db.update(users).set({ tier: "pro" }).where(eq(users.id, user.id));
+    const pro = (await (await app.handle(authedRequest(cookie, `${APP_URL}/api/me/usage`, { method: "GET" }))).json()) as UsageResponse;
     await db.update(users).set({ tier: "max" }).where(eq(users.id, user.id));
+    const max = (await (await app.handle(authedRequest(cookie, `${APP_URL}/api/me/usage`, { method: "GET" }))).json()) as UsageResponse;
 
-    const res = await app.handle(
-      authedRequest(cookie, `${APP_URL}/api/me/usage`, { method: "GET" }),
-    );
-    const body = (await res.json()) as UsageResponse;
-
-    expect(body.tier).toBe("max");
-    expect(body.storage).toEqual({ usedBytes: 0, quotaBytes: 100 * GB });
-    expect(body.caps.maxFileSize).toBe(5 * GB);
-    expect(body.caps.allowedExpiryHours).toContain(2160);
+    expect(max.tier).toBe("max");
+    expect(max.caps).toEqual(pro.caps);
+    expect(max.storage).toEqual(pro.storage);
   });
 
   it("usedBytes and used start at non-negative integers", async () => {
@@ -329,16 +326,6 @@ describe("storage quota", () => {
     );
     expect(results.filter((r) => r.status === 200)).toHaveLength(5);
     expect(results.filter((r) => r.status === 413)).toHaveLength(1);
-  });
-
-  it("gives the higher plan more room", async () => {
-    const { user, cookie } = await paidUser("max");
-    for (let i = 0; i < 5; i++) {
-      const earlier = await createTransfer(24, undefined, undefined, user.id);
-      await createFile({ transferId: earlier.id, size: 5 * GB, mimeType: null, encryptedName: "n", encryptedNameIv: "i", fileIv: "f" });
-    }
-    const transferId = await newTransfer(cookie);
-    expect((await addFile(cookie, transferId, 5 * GB)).status).toBe(200);
   });
 
   // An ownerless transfer is not in anyone's quota, so it must not get

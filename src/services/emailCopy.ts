@@ -108,6 +108,19 @@ const en = {
       footnote:
         "The first delivery is announced at once; after that at most one email per portal every 10 minutes, with the number that arrived. The portal's owner can switch these off in its settings.",
     },
+    added: {
+      subject: (n: number) =>
+        n === 1 ? "Files were added to one of your Tessil transfers" : `Files were added ${n} times to one of your Tessil transfers`,
+      heading: (n: number) => (n === 1 ? "Files were added" : `Files were added ${n} times`),
+      body: (n: number) =>
+        n === 1
+          ? "Someone with the link added files to one of your transfers. Open your transfers to see what came in."
+          : `Files were added to one of your transfers ${n} times since our last email. Open your transfers to see what came in.`,
+      why: "We can't tell you which transfer or which files: both are encrypted and only people with the link can read them.",
+      button: "Open your transfers",
+      footnote:
+        "The first time is announced at once; after that at most one email per transfer every 10 minutes, with the number. You switch this off on the transfer itself.",
+    },
   },
 };
 
@@ -217,6 +230,19 @@ const nl: typeof en = {
       button: "Open het portaal",
       footnote:
         "De eerste levering melden we meteen; daarna hooguit één e-mail per portaal per 10 minuten, met het aantal dat binnenkwam. De eigenaar van het portaal kan dit uitzetten in de instellingen.",
+    },
+    added: {
+      subject: (n: number) =>
+        n === 1 ? "Er is een bestand toegevoegd aan een van je transfers" : `${n} keer bestanden toegevoegd aan een van je transfers`,
+      heading: (n: number) => (n === 1 ? "Er zijn bestanden toegevoegd" : `${n} keer bestanden toegevoegd`),
+      body: (n: number) =>
+        n === 1
+          ? "Iemand met de link heeft bestanden toegevoegd aan een van je transfers. Open je transfers om te zien wat er bij is gekomen."
+          : `Er zijn ${n} keer bestanden toegevoegd aan een van je transfers sinds onze vorige e-mail. Open je transfers om te zien wat er bij is gekomen.`,
+      why: "We kunnen niet zeggen welke transfer of welke bestanden: beide zijn versleuteld en alleen mensen met de link kunnen ze lezen.",
+      button: "Open je transfers",
+      footnote:
+        "De eerste keer melden we meteen; daarna hooguit één e-mail per transfer per 10 minuten, met het aantal. Je zet dit uit bij de transfer zelf.",
     },
   },
 };

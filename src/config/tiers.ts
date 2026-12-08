@@ -24,6 +24,8 @@ export interface TierCaps {
   maxForms: number;
   /** Access keys an account may have. 0 without an account. */
   maxDevices: number;
+  /** May let people with a transfer's link add files to it. */
+  twoWayTransfers: boolean;
 }
 
 /** Accounts a portal can be shared with, besides its owner. One, for now. */
@@ -40,6 +42,7 @@ const ANONYMOUS_CAPS: TierCaps = {
   maxPortals: 0,
   maxForms: 0,
   maxDevices: 0,
+  twoWayTransfers: false,
 };
 
 // Free reads from env so production deploys can override the defaults
@@ -57,43 +60,30 @@ function freeCaps(): TierCaps {
     maxPortals: 0,
     maxForms: 0,
     maxDevices: 1,
+    twoWayTransfers: true,
   };
 }
 
 // 168h = 7d, 336h = 14d, 720h = 30d, 1440h = 60d, 2160h = 90d.
-const PRO_EXPIRY_HOURS = [1, 6, 12, 24, 72, 168, 336, 720] as const;
-const MAX_EXPIRY_HOURS = [...PRO_EXPIRY_HOURS, 1440, 2160] as const;
+const PAID_EXPIRY_HOURS = [1, 6, 12, 24, 72, 168, 336, 720, 1440, 2160] as const;
 
-// The two paid plans share every limit except storage and how long
-// things are kept. The storage quota is what a paying user sees; the
+// One paid plan. The storage quota is what a paying user sees; the
 // monthly volume stays only as a fair-use backstop. The per-file cap is
 // held down until uploads can resume: a dropped connection restarts a
 // file from zero and upload URLs last 4 hours.
-function proCaps(): TierCaps {
+function paidCaps(): TierCaps {
   return {
     maxFileSize: env.PLAN_PAID_MAX_FILE_GB,
     maxTransferSize: 2 * env.PLAN_PAID_MAX_FILE_GB,
-    monthlyVolumeBytes: 100 * GB,
+    monthlyVolumeBytes: 500 * GB,
     dailyTransferCount: 100,
-    allowedExpiryHours: PRO_EXPIRY_HOURS,
+    allowedExpiryHours: PAID_EXPIRY_HOURS,
     storageBytes: env.PLAN_PRO_STORAGE_GB,
     depositRetentionDays: env.PLAN_PRO_RETENTION_DAYS,
     maxPortals: env.PLAN_PRO_MAX_PORTALS,
     maxForms: env.PLAN_PRO_MAX_FORMS,
-    maxDevices: 3,
-  };
-}
-
-function maxCaps(): TierCaps {
-  return {
-    ...proCaps(),
-    monthlyVolumeBytes: 500 * GB,
-    allowedExpiryHours: MAX_EXPIRY_HOURS,
-    storageBytes: env.PLAN_MAX_STORAGE_GB,
-    depositRetentionDays: env.PLAN_MAX_RETENTION_DAYS,
-    maxPortals: env.PLAN_MAX_MAX_PORTALS,
-    maxForms: env.PLAN_MAX_MAX_FORMS,
     maxDevices: 10,
+    twoWayTransfers: true,
   };
 }
 
@@ -104,6 +94,8 @@ export function limitFor(caps: TierCaps, kind: string): number {
   return kind === "form" ? caps.maxForms : caps.maxPortals;
 }
 
+// "max" was a second paid plan until 2026-12. Accounts that hold it get
+// the same limits as "pro".
 export type PaidTier = "pro" | "max";
 
 /**
@@ -112,7 +104,6 @@ export type PaidTier = "pro" | "max";
  */
 export function resolveCaps(user: { tier: string } | null | undefined): TierCaps {
   if (!user) return ANONYMOUS_CAPS;
-  if (user.tier === "pro") return proCaps();
-  if (user.tier === "max") return maxCaps();
+  if (user.tier === "pro" || user.tier === "max") return paidCaps();
   return freeCaps();
 }

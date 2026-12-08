@@ -58,6 +58,11 @@ process.env.POLAR_ACCESS_TOKEN = process.env.POLAR_ACCESS_TOKEN ?? "polar_test_t
 process.env.POLAR_PRODUCT_ID_MONTHLY = process.env.POLAR_PRODUCT_ID_MONTHLY ?? "prod_test_monthly";
 process.env.POLAR_PRODUCT_ID_ANNUAL = process.env.POLAR_PRODUCT_ID_ANNUAL ?? "prod_test_annual";
 
+// Small plan limits, so the tests that fill a quota stay short.
+process.env.PLAN_PRO_STORAGE_GB = "20";
+process.env.PLAN_PRO_MAX_PORTALS = "3";
+process.env.PLAN_PRO_MAX_FORMS = "3";
+
 // Default mock: presigned-URL handouts succeed, deletes are no-ops, and
 // HeadObject pretends the upload landed at the size we have on the file
 // row in the DB. Tests that need to exercise the missing-upload or

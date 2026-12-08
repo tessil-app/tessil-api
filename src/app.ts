@@ -8,6 +8,7 @@ import { ipContextPlugin } from "./auth/ipContextPlugin";
 import { authRoutes } from "./routes/auth.routes";
 import { billingRoutes } from "./routes/billing.routes";
 import { downloadRoutes } from "./routes/download.routes";
+import { additionRoutes } from "./routes/addition.routes";
 import { meRoutes } from "./routes/me.routes";
 import { passkeyRoutes } from "./routes/passkey.routes";
 import { deviceRoutes } from "./routes/device.routes";
@@ -80,6 +81,7 @@ export function createApp() {
     .use(billingRoutes)
     .use(uploadRoutes)
     .use(downloadRoutes)
+    .use(additionRoutes)
     .use(meRoutes)
     .use(vaultRoutes)
     .use(portalRoutes)

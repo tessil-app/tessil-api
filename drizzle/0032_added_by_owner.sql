@@ -1,0 +1,1 @@
+ALTER TABLE "transfers" ADD COLUMN "added_by_owner" boolean DEFAULT false NOT NULL;

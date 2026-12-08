@@ -211,6 +211,27 @@
       "when": 1795458260517,
       "tag": "0029_transfer_completed_at",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1796304119156,
+      "tag": "0030_two_way_transfers",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1796305760472,
+      "tag": "0031_notify_on_add",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1796558380357,
+      "tag": "0032_added_by_owner",
+      "breakpoints": true
     }
   ]
 }
