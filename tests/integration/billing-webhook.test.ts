@@ -252,6 +252,12 @@ describe("POST /api/billing/webhook — subscription.created", () => {
     expect(row.polarEventType).toBe("subscription.created");
     expect(row.processedAt).not.toBeNull();
     expect(row.error).toBeNull();
+    // Kept: what happened. Not kept: who bought.
+    const kept = row.rawPayload as { type: string; data: Record<string, unknown> };
+    expect(kept.type).toBe("subscription.created");
+    expect(kept.data.id).toBe("sub_audit");
+    expect(kept.data.customer).toBeUndefined();
+    expect(JSON.stringify(kept)).not.toContain("@");
   });
 
   it("unknown externalId is audited but no user row mutates", async () => {

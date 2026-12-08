@@ -51,6 +51,16 @@ interface PolarSubscriptionData {
   };
 }
 
+// What is kept of an event: enough to see what happened, nothing about the buyer.
+function auditPayload(event: { type: string; timestamp?: unknown; data?: unknown }): Record<string, unknown> {
+  const d = (event.data ?? {}) as Record<string, unknown>;
+  const kept: Record<string, unknown> = {};
+  for (const key of ["id", "status", "currentPeriodEnd", "cancelAtPeriodEnd", "productId", "customerId"]) {
+    if (d[key] !== undefined) kept[key] = d[key];
+  }
+  return { type: event.type, timestamp: event.timestamp ?? null, data: kept };
+}
+
 /** The key under which a checkout carries the buyer's account. See createCheckout. */
 const USER_ID_METADATA = "tessil_user_id";
 
@@ -364,7 +374,7 @@ export const billingRoutes = new Elysia({ prefix: "/api/billing" })
           id: eventRowId,
           polarEventId,
           polarEventType: event.type,
-          rawPayload: event as unknown as Record<string, unknown>,
+          rawPayload: auditPayload(event),
         });
       } catch {
         // UNIQUE violation on polar_event_id: we have seen this delivery.

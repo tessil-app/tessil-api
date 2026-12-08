@@ -566,10 +566,9 @@ export const subscriptions = pgTable('subscriptions', {
 }));
 
 // Polar webhook event audit. One row per received event, dedup'd on
-// `polarEventId` (UNIQUE) so duplicate deliveries no-op. Raw payload
-// stored for forensics — Polar retains canonical invoice records for
-// 7-year EU tax compliance, our 90-day local retention is operational
-// only (matches auth_events convention).
+// `polarEventId` (UNIQUE) so duplicate deliveries no-op. `raw_payload`
+// holds a cut-down copy (type, ids, status, dates), never the buyer's
+// details. Rows are purged after 90 days; Polar keeps the invoices.
 export const billingEvents = pgTable('billing_events', {
   id: varchar('id', { length: 21 }).primaryKey(), // nanoid
   polarEventId: varchar('polar_event_id', { length: 64 }).notNull(),
