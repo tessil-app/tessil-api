@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { eq, and, or, gt, lt, desc, sql, notExists, inArray, count } from 'drizzle-orm';
+import { eq, and, or, gt, lt, desc, sql, notExists, inArray, count, isNull } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { nanoid } from 'nanoid';
 import { db } from '../db';
@@ -420,7 +420,7 @@ async function hardDeleteTransfer(id: string): Promise<void> {
 // case the caller must keep the rows: they are the only record of the
 // keys, and deleting them would orphan the ciphertext for good.
 export async function removeStoredFiles(
-  rows: Pick<File, 'r2Key' | 'uploadId'>[],
+  rows: (Pick<File, 'r2Key' | 'uploadId'> & Partial<Pick<File, 'thumbSize' | 'thumbUploadId'>>)[],
 ): Promise<boolean> {
   const { abortMultipartUpload, deleteFromR2 } = await import('./r2.service');
   let allRemoved = true;
@@ -428,6 +428,11 @@ export async function removeStoredFiles(
     try {
       if (row.uploadId) await abortMultipartUpload(row.r2Key, row.uploadId);
       await deleteFromR2(row.r2Key);
+      // The preview goes with its file.
+      if (row.thumbUploadId && row.thumbUploadId !== THUMB_CLAIMED) {
+        await abortMultipartUpload(thumbKeyOf(row), row.thumbUploadId);
+      }
+      if (row.thumbSize != null) await deleteFromR2(thumbKeyOf(row));
     } catch (err) {
       allRemoved = false;
       console.error(`[storage] Failed to remove ${row.r2Key}:`, err);
@@ -979,6 +984,58 @@ export async function getFileById(id: string): Promise<File | null> {
     .limit(1);
 
   return file ?? null;
+}
+
+// ─── previews ────────────────────────────────────────────────────────────────
+
+/** The most a preview may weigh, encrypted. */
+export const THUMB_MAX_BYTES = 64 * 1024;
+/** Held in thumb_upload_id between claiming a file's one preview and storage answering. */
+export const THUMB_CLAIMED = 'claimed';
+
+export function thumbKeyOf(file: Pick<File, 'r2Key'>): string {
+  return `${file.r2Key}.thumb`;
+}
+
+/** Stored and finished, so it can be served. */
+export function hasThumb(file: Pick<File, 'thumbSize' | 'thumbUploadId'>): boolean {
+  return file.thumbSize !== null && file.thumbUploadId === null;
+}
+
+// A file gets one try at a preview. Returns false when it was already taken,
+// so repeated calls cannot open upload after upload at the storage provider.
+export async function claimThumb(fileId: string, size: number): Promise<boolean> {
+  const claimed = await db
+    .update(files)
+    .set({ thumbSize: size, thumbUploadId: THUMB_CLAIMED })
+    .where(and(eq(files.id, fileId), eq(files.isDeleted, false), isNull(files.thumbSize)))
+    .returning({ id: files.id });
+  return claimed.length > 0;
+}
+
+export async function setThumbUploadId(fileId: string, uploadId: string | null): Promise<void> {
+  await db.update(files).set({ thumbUploadId: uploadId }).where(eq(files.id, fileId));
+}
+
+/** Forgets a preview that never finished. The file keeps its one try used. */
+export async function dropThumb(fileId: string): Promise<void> {
+  await db.update(files).set({ thumbSize: null, thumbUploadId: null }).where(eq(files.id, fileId));
+}
+
+// Called when a transfer goes live: an upload link for a preview must not
+// outlive the upload it belongs to.
+export async function closeOpenThumbs(rows: File[]): Promise<void> {
+  const { abortMultipartUpload } = await import('./r2.service');
+  for (const row of rows) {
+    if (row.thumbUploadId === null) continue;
+    try {
+      if (row.thumbUploadId !== THUMB_CLAIMED) await abortMultipartUpload(thumbKeyOf(row), row.thumbUploadId);
+      await dropThumb(row.id);
+    } catch (err) {
+      // Left for removeStoredFiles, which aborts it with the file.
+      console.error(`[storage] Failed to close preview upload of ${row.id}:`, err);
+    }
+  }
 }
 
 export async function setFileUploadId(id: string, uploadId: string | null): Promise<void> {

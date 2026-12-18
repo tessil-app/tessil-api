@@ -106,6 +106,11 @@ export const files = pgTable('files', {
   // Times a download URL was handed out for this file. The transfer's
   // max_downloads caps each file separately.
   downloadCount: integer('download_count').default(0).notNull(),
+  // A small encrypted preview made by the sender's browser, stored beside
+  // the file. The size is set when its upload starts; it is there to be
+  // served once the upload ID is cleared. See docs/adr/0019.
+  thumbSize: integer('thumb_size'),
+  thumbUploadId: text('thumb_upload_id'),
 }, (table) => ({
   // Every per-transfer file lookup and the cascade in the cleanup path.
   transferIdIdx: index('files_transfer_id_idx').on(table.transferId),

@@ -1,5 +1,5 @@
 import { Elysia, t } from 'elysia';
-import { ADD_TOKEN_BYTES, hashAddToken, createTransfer, completeTransfer, abortTransfer, logCompletedTransfer, createFile, createFileWithinQuota, deleteFileById, getFileById, getOwnTotalSize, getTransferTotalSize, getValidTransfer, getTransferById, getFilesByTransferId, removeStoredFiles, setFileUploadId } from '../services/file.service';
+import { ADD_TOKEN_BYTES, hashAddToken, createTransfer, completeTransfer, abortTransfer, logCompletedTransfer, createFile, createFileWithinQuota, deleteFileById, getFileById, getOwnTotalSize, getTransferTotalSize, getValidTransfer, getTransferById, getFilesByTransferId, removeStoredFiles, setFileUploadId, THUMB_CLAIMED, THUMB_MAX_BYTES, claimThumb, closeOpenThumbs, dropThumb, setThumbUploadId, thumbKeyOf } from '../services/file.service';
 import {
   completeMultipartUpload,
   headObject,
@@ -81,6 +81,17 @@ function decodeBase64Url(input: string): Uint8Array | null {
   } catch {
     return null;
   }
+}
+
+// The file a preview may be added to: one of a transfer that is still
+// being uploaded by this caller. Responses to forms get no previews.
+async function thumbTarget(transferId: string, fileId: string, userId: string | undefined) {
+  if (!isValidNanoId(transferId) || !isValidNanoId(fileId)) return null;
+  const transfer = await getValidTransfer(transferId);
+  if (!transfer || transfer.isCompleted || transfer.portalId !== null) return null;
+  if (transfer.userId !== null && transfer.userId !== userId) return null;
+  const file = await getFileById(fileId);
+  return file && file.transferId === transferId ? file : null;
 }
 
 export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
@@ -470,6 +481,75 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
     }),
   })
 
+  // A preview of a file: a small picture the sender's browser made and
+  // encrypted under the transfer's key. It travels the same way a file
+  // does, through one part of a multipart upload, so its upload link dies
+  // when the upload is finished or aborted. Each file gets one.
+  .post('/thumb/init', async ({ body, me, set }) => {
+    const { transferId, fileId, size } = body;
+    const found = await thumbTarget(transferId, fileId, me?.id);
+    if (!found) {
+      set.status = 404;
+      return { error: 'File not found' };
+    }
+    if (!(await claimThumb(fileId, size))) {
+      set.status = 409;
+      return { error: 'This file already has a preview.' };
+    }
+    try {
+      const { uploadId, partUrls } = await initMultipartUpload(thumbKeyOf(found), size);
+      await setThumbUploadId(fileId, uploadId);
+      return { uploadId, partUrls };
+    } catch (err) {
+      console.error('[upload] preview init failed:', err);
+      await dropThumb(fileId);
+      set.status = 502;
+      return { error: 'Storage initialisation failed.' };
+    }
+  }, {
+    body: t.Object({
+      transferId: t.String({ minLength: 21, maxLength: 21 }),
+      fileId: t.String({ minLength: 21, maxLength: 21 }),
+      size: t.Integer({ minimum: 1, maximum: THUMB_MAX_BYTES }),
+    }),
+  })
+
+  .post('/thumb/complete', async ({ body, me, set }) => {
+    const { transferId, fileId, parts } = body;
+    const found = await thumbTarget(transferId, fileId, me?.id);
+    if (!found || found.thumbSize === null) {
+      set.status = 404;
+      return { error: 'File not found' };
+    }
+    // Asked again after a lost answer.
+    if (found.thumbUploadId === null) return { fileId };
+    if (found.thumbUploadId === THUMB_CLAIMED) {
+      set.status = 409;
+      return { error: 'The preview upload has not started.' };
+    }
+    try {
+      await completeMultipartUpload(thumbKeyOf(found), found.thumbUploadId, parts);
+      await setThumbUploadId(fileId, null);
+      return { fileId };
+    } catch (err) {
+      console.error('[upload] preview complete failed:', err);
+      set.status = 502;
+      return { error: 'Failed to finalise the preview.' };
+    }
+  }, {
+    body: t.Object({
+      transferId: t.String({ minLength: 21, maxLength: 21 }),
+      fileId: t.String({ minLength: 21, maxLength: 21 }),
+      parts: t.Array(
+        t.Object({
+          partNumber: t.Number({ minimum: 1, maximum: 1 }),
+          etag: t.String({ minLength: 1, maxLength: 256 }),
+        }),
+        { minItems: 1, maxItems: 1 },
+      ),
+    }),
+  })
+
   // Abort a single file's upload. Tears down the multipart upload and
   // any object it already produced, releases the monthly volume
   // reservation, and deletes the file row. Idempotent.
@@ -650,6 +730,7 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
       set.status = 409;
       return { error: 'Transfer changed while completing. Please retry.' };
     }
+    await closeOpenThumbs(transferFiles);
     logCompletedTransfer(transfer).catch(() => {}); // fire-and-forget, never blocks response
     if (transfer.portalId) void notifyOfDelivery(transfer.portalId);
     if (transfer.parentId && !transfer.addedByOwner) void notifyOfAddition(transfer.parentId);

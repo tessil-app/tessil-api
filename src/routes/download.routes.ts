@@ -1,5 +1,5 @@
 import { Elysia, t } from 'elysia';
-import { getAddedFiles, getCompletedValidTransfer, getTransferById, getFilesByTransferId, getFileById, claimDownloadSlot, verifyTransferPassword, type AddedFile } from '../services/file.service';
+import { getAddedFiles, getCompletedValidTransfer, getTransferById, getFilesByTransferId, getFileById, claimDownloadSlot, hasThumb, thumbKeyOf, verifyTransferPassword, type AddedFile } from '../services/file.service';
 import type { File } from '../db/schema';
 import { getPresignedDownloadUrl } from '../services/r2.service';
 import { checkIpRateLimit, rateLimiters } from '../services/ratelimit.service';
@@ -19,6 +19,8 @@ const fileOut = (file: File) => ({
   fileIv: file.fileIv,
   size: file.size,
   mimeType: file.mimeType,
+  // Present only when the sender's browser stored a preview.
+  ...(hasThumb(file) ? { thumb: true } : {}),
 });
 // A file someone with the link added says so, and when.
 // What the owner added later is an ordinary file of the transfer.
@@ -149,6 +151,46 @@ export const downloadRoutes = new Elysia({ prefix: '/api/download' })
     }),
     body: t.Object({
       password: t.String({ maxLength: 256 })
+    })
+  })
+
+  // Links to the previews of a transfer's files. A preview is a small
+  // encrypted picture, so fetching one is not a download and counts as none.
+  .get('/transfer/:id/thumbs', async ({ params, ipContext, request, set }) => {
+    if (!isValidNanoId(params.id)) {
+      set.status = 404;
+      return { error: 'Transfer not found or has expired' };
+    }
+    const rateLimit = await checkIpRateLimit(ipContext, rateLimiters.download);
+    if (!rateLimit.allowed) {
+      set.status = 429;
+      set.headers['Retry-After'] = String(rateLimit.resetIn);
+      return { error: 'Rate limit exceeded. Try again later.' };
+    }
+    const transfer = await getCompletedValidTransfer(params.id);
+    // A deposit has no public download path, and neither has an addition on its own.
+    if (!transfer || transfer.portalId !== null || transfer.parentId !== null) {
+      set.status = 404;
+      return { error: 'Transfer not found or has expired' };
+    }
+    if (transfer.passwordHash !== null) {
+      const headerToken = request.headers.get('x-transfer-token');
+      if (!headerToken || !(await verifyDownloadToken(headerToken, transfer.id))) {
+        set.status = 401;
+        return { error: 'Password verification required' };
+      }
+    }
+    const all = [...(await getFilesByTransferId(transfer.id)), ...(await getAddedFiles(transfer.id))];
+    const thumbs = [];
+    for (const file of all) {
+      if (!hasThumb(file)) continue;
+      const presigned = await getPresignedDownloadUrl(thumbKeyOf(file), transfer.expiresAt);
+      thumbs.push({ fileId: file.id, url: presigned.url, expiresAt: presigned.expiresAt.toISOString() });
+    }
+    return { thumbs };
+  }, {
+    params: t.Object({
+      id: t.String()
     })
   })
 
