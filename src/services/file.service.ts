@@ -79,6 +79,8 @@ export async function setOwnedTransferAdding(
       ...(change.notifyOnAdd !== undefined ? { notifyOnAdd: change.notifyOnAdd } : {}),
       // Nothing to announce once adding is off.
       ...(change.addTokenHash === null ? { notifyOnAdd: false } : {}),
+      // Files that came while the emails were off are not announced later.
+      ...(change.notifyOnAdd === true ? { addNotifiedAt: null } : {}),
     })
     .where(
       and(
@@ -335,10 +337,32 @@ export async function getCompletedValidTransfer(id: string): Promise<Transfer | 
   return transfer;
 }
 
+/** Live files of a transfer itself and of finished additions to it. Needs `transfers` joined. */
+function inTransferOrAdded(transferId: string) {
+  return and(
+    or(eq(transfers.id, transferId), eq(transfers.parentId, transferId)),
+    eq(transfers.isCompleted, true),
+    eq(transfers.isDeleted, false),
+    eq(files.isDeleted, false),
+  );
+}
+
+async function countLiveFiles(transferId: string): Promise<number> {
+  const [row] = await db
+    .select({ n: count() })
+    .from(files)
+    .innerJoin(transfers, eq(transfers.id, files.transferId))
+    .where(inTransferOrAdded(transferId));
+  return Number(row?.n ?? 0);
+}
+
 // Atomic "may I download this file?" gate. `max_downloads` caps each
 // file separately, so one recipient can fetch every file of a transfer
 // on a single download. The transfer's download_count is the number of
 // complete downloads: the lowest count across its files.
+//
+// An added file follows the transfer it was added to: that transfer's cap
+// applies, and its count covers added files too.
 //
 // The transfer row is locked first, so concurrent claims cannot both
 // pass a stale read and overshoot the cap.
@@ -349,20 +373,22 @@ export async function getCompletedValidTransfer(id: string): Promise<Transfer | 
 // collapses all of them into a single 404 per doc 20 §4.
 export async function claimDownloadSlot(fileId: string): Promise<number | null> {
   return db.transaction(async (tx) => {
-    const [row] = await tx
-      .select({ id: transfers.id, maxDownloads: transfers.maxDownloads })
+    const live = and(
+      eq(transfers.isDeleted, false),
+      eq(transfers.isCompleted, true),
+      gt(transfers.expiresAt, new Date()),
+    );
+    const [holder] = await tx
+      .select({ id: transfers.id, parentId: transfers.parentId })
       .from(files)
       .innerJoin(transfers, eq(transfers.id, files.transferId))
-      .where(
-        and(
-          eq(files.id, fileId),
-          eq(files.isDeleted, false),
-          eq(transfers.isDeleted, false),
-          eq(transfers.isCompleted, true),
-          gt(transfers.expiresAt, new Date()),
-        ),
-      )
-      .for('update', { of: transfers });
+      .where(and(eq(files.id, fileId), eq(files.isDeleted, false), live));
+    if (!holder) return null;
+    const [row] = await tx
+      .select({ id: transfers.id, maxDownloads: transfers.maxDownloads })
+      .from(transfers)
+      .where(and(eq(transfers.id, holder.parentId ?? holder.id), live))
+      .for('update');
     if (!row) return null;
 
     const claimed = await tx
@@ -380,11 +406,15 @@ export async function claimDownloadSlot(fileId: string): Promise<number | null> 
     const [lowest] = await tx
       .select({ count: sql<number>`min(${files.downloadCount})` })
       .from(files)
-      .where(and(eq(files.transferId, row.id), eq(files.isDeleted, false)));
-    const downloadCount = Number(lowest?.count ?? 0);
-
-    await tx.update(transfers).set({ downloadCount }).where(eq(transfers.id, row.id));
-    return downloadCount;
+      .innerJoin(transfers, eq(transfers.id, files.transferId))
+      .where(inTransferOrAdded(row.id));
+    // A file added later starts at zero; the count never goes back for it.
+    const [updated] = await tx
+      .update(transfers)
+      .set({ downloadCount: sql`greatest(${transfers.downloadCount}, ${Number(lowest?.count ?? 0)}::int)` })
+      .where(eq(transfers.id, row.id))
+      .returning({ downloadCount: transfers.downloadCount });
+    return updated?.downloadCount ?? null;
   });
 }
 
@@ -410,9 +440,12 @@ async function logTransferEvent(
   }
 }
 
-async function hardDeleteTransfer(id: string): Promise<void> {
-  await db.delete(files).where(eq(files.transferId, id));
+// Returns the bytes whose rows this call removed, so a caller refunding
+// them does so once however many requests race.
+async function hardDeleteTransfer(id: string): Promise<number> {
+  const gone = await db.delete(files).where(eq(files.transferId, id)).returning({ size: files.size });
   await db.delete(transfers).where(eq(transfers.id, id));
+  return gone.reduce((sum, f) => sum + f.size, 0);
 }
 
 // Removes the stored bytes behind file rows: the open multipart upload,
@@ -436,29 +469,31 @@ export async function removeStoredFiles(
   return allRemoved;
 }
 
-// Storage first, rows second. Returns false, leaving the rows for the
-// next sweep, when storage could not be cleared.
+// Storage first, rows second. Returns null, leaving the rows for the
+// next sweep, when storage could not be cleared; else the bytes removed.
 async function removeTransfer(
   transfer: Transfer,
   event: 'expired' | 'aborted',
-): Promise<boolean> {
+): Promise<number | null> {
   const transferFiles = await getFilesForTransfer(transfer.id);
-  if (!(await removeStoredFiles(transferFiles))) return false;
+  if (!(await removeStoredFiles(transferFiles))) return null;
 
   const totalBytes = transferFiles.reduce((sum, f) => sum + f.size, 0);
   await logTransferEvent(event, transfer, transferFiles.length, totalBytes);
-  await hardDeleteTransfer(transfer.id);
-  return true;
+  return hardDeleteTransfer(transfer.id);
 }
 
-export async function abortTransfer(id: string): Promise<boolean> {
+/** Removes an unfinished transfer. The bytes to refund, or null when nothing was removed. */
+export async function abortTransfer(id: string): Promise<number | null> {
   const transfer = await getTransferById(id);
-  if (!transfer) return true;
+  if (!transfer) return 0;
+  // Finished since the caller looked: it is live now.
+  if (transfer.isCompleted) return null;
   return removeTransfer(transfer, 'aborted');
 }
 
 export async function deleteExpiredTransfer(transfer: Transfer): Promise<boolean> {
-  return removeTransfer(transfer, 'expired');
+  return (await removeTransfer(transfer, 'expired')) !== null;
 }
 
 export async function logCompletedTransfer(transfer: Transfer): Promise<void> {
@@ -611,8 +646,10 @@ export async function getOwnedLiveFile(
   transferId: string,
   fileId: string,
 ): Promise<{ file: File; expiresAt: Date } | null> {
-  const transfer = await getCompletedValidTransfer(transferId);
-  if (!transfer || transfer.userId !== userId) return null;
+  // Not held to the download limit: that is for people with the link.
+  const transfer = await getTransferById(transferId);
+  if (!transfer || transfer.userId !== userId || !transfer.isCompleted) return null;
+  if (new Date(transfer.expiresAt) < new Date()) return null;
   const [row] = await db
     .select({ file: files })
     .from(files)
@@ -679,9 +716,12 @@ export async function getFileMetadataForOwnedTransfer(
 }
 
 // What others added goes when the transfer does.
-async function softDeleteAdditions(parentIds: string[]): Promise<void> {
+export async function softDeleteAdditions(
+  parentIds: string[],
+  executor: Pick<typeof db, 'update'> = db,
+): Promise<void> {
   if (parentIds.length === 0) return;
-  await db
+  await executor
     .update(transfers)
     .set({ isDeleted: true })
     .where(and(inArray(transfers.parentId, parentIds), eq(transfers.isDeleted, false)));
@@ -750,8 +790,8 @@ export async function deleteOwnedTransferFile(
     .limit(1);
   if (!file) return { ok: false, reason: 'not_found' };
 
-  // A file someone added sits in an addition to this transfer. Removing
-  // it never takes the owner's transfer with it.
+  // An added file sits in an addition to this transfer. The transfer goes
+  // only when nothing is left in it, added files included.
   if (file.transferId !== transferId) {
     const [addition] = await db
       .select({ id: transfers.id })
@@ -773,21 +813,12 @@ export async function deleteOwnedTransferFile(
       .from(files)
       .where(and(eq(files.transferId, addition.id), eq(files.isDeleted, false)));
     if (Number(inAddition?.n ?? 0) === 0) await markTransferAsDeleted(addition.id);
-    const [own] = await db
-      .select({ n: count() })
-      .from(files)
-      .where(and(eq(files.transferId, transferId), eq(files.isDeleted, false)));
-    return { ok: true, remaining: Number(own?.n ?? 0) };
+  } else {
+    if (!(await removeStoredFiles([file]))) return { ok: false, reason: 'storage' };
+    await deleteFileById(file.id);
   }
 
-  if (!(await removeStoredFiles([file]))) return { ok: false, reason: 'storage' };
-  await deleteFileById(file.id);
-
-  const [left] = await db
-    .select({ n: count() })
-    .from(files)
-    .where(and(eq(files.transferId, transferId), eq(files.isDeleted, false)));
-  const remaining = Number(left?.n ?? 0);
+  const remaining = await countLiveFiles(transferId);
   if (remaining === 0) await softDeleteOwnedTransfer(userId, transferId);
   return { ok: true, remaining };
 }
@@ -816,7 +847,7 @@ export async function getSoftDeletedTransfers(): Promise<Transfer[]> {
 // to transfer_events as 'aborted' (user-initiated termination). User-attributed
 // audit is logged separately to auth_events at the DELETE handler. See doc 20 §7.
 export async function purgeOwnerDeletedTransfer(transfer: Transfer): Promise<boolean> {
-  return removeTransfer(transfer, 'aborted');
+  return (await removeTransfer(transfer, 'aborted')) !== null;
 }
 
 // File operations
@@ -1184,6 +1215,23 @@ export async function markOrphanedDepositsDeleted(): Promise<number> {
         sql`${transfers.portalId} IS NOT NULL`,
         eq(transfers.isDeleted, false),
         notExists(db.select({ id: portals.id }).from(portals).where(eq(portals.id, transfers.portalId))),
+      ),
+    )
+    .returning({ id: transfers.id });
+  return updated.length;
+}
+
+/** The same for additions whose transfer is gone. */
+export async function markOrphanedAdditionsDeleted(): Promise<number> {
+  const parent = alias(transfers, 'parent');
+  const updated = await db
+    .update(transfers)
+    .set({ isDeleted: true })
+    .where(
+      and(
+        sql`${transfers.parentId} IS NOT NULL`,
+        eq(transfers.isDeleted, false),
+        notExists(db.select({ id: parent.id }).from(parent).where(eq(parent.id, transfers.parentId))),
       ),
     )
     .returning({ id: transfers.id });

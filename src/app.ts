@@ -1,6 +1,7 @@
 // App factory: builds the Elysia instance without listening. Used by the
 // production entrypoint (`src/index.ts`) and by the in-process test harness.
 
+import { errorStack, errorSummary } from "./utils/errorSummary";
 import { cors } from "@elysiajs/cors";
 import { Elysia } from "elysia";
 import { env } from "./config/env";
@@ -49,12 +50,7 @@ export function createApp() {
         return { error: "Malformed request body" };
       }
 
-      const message = error instanceof Error ? error.message : String(error);
-      const stack = error instanceof Error ? error.stack : undefined;
-      console.error(
-        `[error] ${code} ${request.method} ${path}: ${message}`,
-        stack ?? "",
-      );
+      console.error(`[error] ${code} ${request.method} ${path}: ${errorSummary(error)}`, errorStack(error));
 
       set.status = 500;
       return { error: "Internal server error" };

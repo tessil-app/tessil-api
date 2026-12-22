@@ -21,7 +21,7 @@ import { createApp } from "../../src/app";
 import { env } from "../../src/config/env";
 import { db } from "../../src/db";
 import { billingEvents, subscriptions, users } from "../../src/db/schema";
-import { authedRequest, createAuthedUser } from "../helpers/auth";
+import { authedRequest, createAuthedUser, loadUser } from "../helpers/auth";
 import { ensureMigrations, resetDb } from "../helpers/db";
 
 const APP_URL = process.env.APP_URL!;
@@ -773,5 +773,31 @@ describe("POST /api/billing/webhook: a customer Polar knew before", () => {
     expect(events[0].error).toBeNull();
     // And once applied, a third copy is a duplicate.
     expect(await (await deliver()).json()).toMatchObject({ deduplicated: true });
+  });
+});
+
+describe("POST /api/billing/webhook, several subscriptions on one account", () => {
+  const ids = (n: string, externalId: string) => ({ subscriptionId: `sub_${n}`, customerId: "cus_many", externalId });
+  const deliver = async (payload: object) => {
+    const signed = signEvent(payload);
+    const res = await app.handle(
+      new Request(`${APP_URL}/api/billing/webhook`, { method: "POST", headers: signed.headers, body: signed.body }),
+    );
+    expect(res.status).toBeLessThan(300);
+  };
+
+  it("keeps the plan when an old or unpaid subscription reports in", async () => {
+    const { user } = await createAuthedUser();
+    await deliver(subscriptionCreatedPayload({ ...ids("old", user.id), status: "canceled" }));
+    await deliver(subscriptionCreatedPayload(ids("new", user.id)));
+    expect((await loadUser(user.id))?.tier).toBe("pro");
+
+    await deliver(subscriptionRevokedPayload(ids("old", user.id)));
+    expect((await loadUser(user.id))?.tier).toBe("pro");
+    await deliver(subscriptionCreatedPayload({ ...ids("try", user.id), status: "incomplete" }));
+    expect((await loadUser(user.id))?.tier).toBe("pro");
+
+    await deliver(subscriptionRevokedPayload(ids("new", user.id)));
+    expect((await loadUser(user.id))?.tier).toBe("free");
   });
 });

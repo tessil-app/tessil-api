@@ -38,12 +38,12 @@ function getRedis(): Redis | null {
     redis = new Redis(env.REDIS_URL, {
       maxRetriesPerRequest: 1,
       retryStrategy: (times) => {
-        if (times > 3) {
+        if (times > 3 && redisAvailable) {
           console.warn('[RateLimit] Redis unavailable, falling back to in-memory');
           redisAvailable = false;
-          return null; // Stop retrying
         }
-        return Math.min(times * 100, 1000);
+        // Keeps trying, so limits return to Redis when it does.
+        return Math.min(times * 100, 30_000);
       },
       lazyConnect: true,
     });
@@ -196,7 +196,7 @@ export async function checkAuthedOrIpRateLimit(
 
 async function ipRateLimitIdentifier(ipContext: IpContext): Promise<string> {
   const salt = await getActiveSalt("ratelimit");
-  return ipContext.hmac(salt.secret).toString("hex");
+  return ipContext.networkHmac(salt.secret).toString("hex");
 }
 
 async function checkRedisRateLimit(
@@ -549,6 +549,16 @@ const RATELIMIT_VERSION_KEY = 'ratelimit:keyspace-version';
  * boots are no-ops until the version constant is bumped again.
  */
 export async function flushLegacyRateLimitKeys(): Promise<number> {
+  try {
+    return await flushOldKeyspace();
+  } catch (err) {
+    // The API starts without Redis; limits are kept in memory meanwhile.
+    console.warn('[RateLimit] Startup flush skipped:', err instanceof Error ? err.message : err);
+    return 0;
+  }
+}
+
+async function flushOldKeyspace(): Promise<number> {
   const redisClient = getRedis();
   if (!redisClient || !redisAvailable) {
     // Memory-only mode has no cross-restart state, so nothing to flush.

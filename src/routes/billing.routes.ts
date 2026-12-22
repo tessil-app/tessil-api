@@ -4,13 +4,14 @@
 // redirect the browser to Polar-hosted pages.
 
 import { Elysia, t } from "elysia";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { authPlugin } from "../auth/middleware";
 import { findUserByEmail } from "../auth/users";
 import { env } from "../config/env";
 import type { PaidTier } from "../config/tiers";
 import { db } from "../db";
+import { errorSummary } from "../utils/errorSummary";
 import { billingEvents, subscriptions, users, type Subscription } from "../db/schema";
 import {
   createPortalSession,
@@ -28,6 +29,30 @@ function tierFor(data: PolarSubscriptionData): "free" | PaidTier {
   if (!PRO_STATUSES.has(data.status)) return "free";
   const maxProducts = [env.POLAR_PRODUCT_ID_MAX_MONTHLY, env.POLAR_PRODUCT_ID_MAX_ANNUAL];
   return data.productId && maxProducts.includes(data.productId) ? "max" : "pro";
+}
+
+type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+// The plan follows every subscription the account has, not only the one an
+// event is about: an old one ending must not take away a newer one.
+async function syncTier(tx: Tx, userId: string, data: PolarSubscriptionData): Promise<void> {
+  const [live] = await tx
+    .select({ polarSubscriptionId: subscriptions.polarSubscriptionId })
+    .from(subscriptions)
+    .where(
+      and(
+        eq(subscriptions.userId, userId),
+        isNull(subscriptions.canceledAt),
+        inArray(subscriptions.status, [...PRO_STATUSES]),
+      ),
+    )
+    .limit(1);
+  // Another live subscription already set the plan when its event came.
+  if (live && live.polarSubscriptionId !== data.id) return;
+  await tx
+    .update(users)
+    .set({ tier: live ? tierFor(data) : "free" })
+    .where(eq(users.id, userId));
 }
 
 // `externalId` is the user ID we set at checkout — every subsequent
@@ -180,21 +205,18 @@ async function applySubscriptionState(
       });
     }
 
-    // Sync the user's tier and persist the customer ID on first sight.
-    // polarCustomerId is set-once.
-    await tx
-      .update(users)
-      .set({
-        tier: tierFor(data),
-        ...(user.polarCustomerId ? {} : { polarCustomerId: data.customerId }),
-      })
-      .where(eq(users.id, user.id));
+    await syncTier(tx, user.id, data);
+    // Set once, on first sight.
+    if (!user.polarCustomerId) {
+      await tx.update(users).set({ polarCustomerId: data.customerId }).where(eq(users.id, user.id));
+    }
 
     return { ok: true, subscriptionId };
   });
 }
 
-// Terminal cancel: row is closed out, user drops to Free. Always
+// Terminal cancel: row is closed out, user drops to Free unless another
+// subscription is live. Always
 // applied, since nothing can follow it on the same subscription.
 async function applyTerminalCancel(
   data: PolarSubscriptionData,
@@ -232,7 +254,7 @@ async function applyTerminalCancel(
         updatedAt: at,
         canceledAt: at,
       });
-      await tx.update(users).set({ tier: "free" }).where(eq(users.id, externalId));
+      await syncTier(tx, externalId, data);
       return { ok: true, subscriptionId };
     }
 
@@ -246,7 +268,7 @@ async function applyTerminalCancel(
       })
       .where(eq(subscriptions.id, existing.id));
 
-    await tx.update(users).set({ tier: "free" }).where(eq(users.id, existing.userId));
+    await syncTier(tx, existing.userId, data);
     return { ok: true, subscriptionId: existing.id };
   });
 }
@@ -424,7 +446,7 @@ export const billingRoutes = new Elysia({ prefix: "/api/billing" })
             result = { ok: true, reason: "ignored event type" };
         }
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errorSummary(err);
         await db
           .update(billingEvents)
           .set({ error: message })

@@ -11,6 +11,7 @@
 
 import { createHmac, type BinaryLike } from "node:crypto";
 import { existsSync } from "node:fs";
+import { isIPv6 } from "node:net";
 import { join } from "node:path";
 import maxmind, {
   type AsnResponse,
@@ -29,6 +30,8 @@ export interface IpContext {
   city: string | null;
   /** HMAC-SHA-256 of the raw client IP under the given per-purpose salt. */
   hmac(secret: BinaryLike): Buffer;
+  /** The same over the network a limit applies to: a /64 for IPv6, the address for IPv4. */
+  networkHmac(secret: BinaryLike): Buffer;
 }
 
 const UNKNOWN = "unknown";
@@ -157,7 +160,22 @@ function makeContext(
       const input = rawIp ?? "\x00";
       return createHmac("sha256", secret).update(input).digest();
     },
+    networkHmac(secret) {
+      return createHmac("sha256", secret).update(rawIp ? networkOf(rawIp) : "\x00").digest();
+    },
   };
+}
+
+// One IPv6 connection owns a whole /64, so counting single addresses would
+// give it as many allowances as it likes.
+function networkOf(ip: string): string {
+  if (!isIPv6(ip) || ip.includes(".")) return ip;
+  const [head = "", tail] = ip.toLowerCase().split("%")[0]!.split("::");
+  const left = head ? head.split(":") : [];
+  const right = tail ? tail.split(":") : [];
+  const gap = tail === undefined ? 0 : 8 - left.length - right.length;
+  const groups = [...left, ...Array<string>(gap).fill("0"), ...right];
+  return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(":")}::/64`;
 }
 
 /**
