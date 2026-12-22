@@ -19,7 +19,8 @@ import { findUserById } from '../auth/users';
 import { getPortal } from '../services/portal.service';
 import { notifyOfAddition, notifyOfDelivery } from '../services/deliveryNotice.service';
 import { deviceAccess } from '../auth/deviceAuth';
-import type { User } from '../db/schema';
+import type { Transfer, User } from '../db/schema';
+import type { IpContext } from '../utils/ipContext';
 import { exceedsTotalLimit } from '../utils/limits';
 import { authPlugin } from '../auth/middleware';
 import { ipContextPlugin } from '../auth/ipContextPlugin';
@@ -70,6 +71,28 @@ async function additionTarget(addition: {
   if (addition.addedByOwner) return { owner, own: true };
   if (parent.addTokenHash === null || !resolveCaps(owner).twoWayTransfers) return null;
   return { owner, own: false };
+}
+
+// Gives back monthly volume reserved at init, to whoever it was charged to.
+async function refundVolume(
+  transfer: Transfer,
+  bytes: number,
+  callerId: string | undefined,
+  ipContext: IpContext,
+): Promise<void> {
+  const sending = { ...rateLimiters.monthlyUploadVolume, maxBytes: 0, increment: 0 };
+  if (transfer.parentId) {
+    const parent = await getTransferById(transfer.parentId);
+    if (!parent?.userId) return;
+    if (transfer.addedByOwner) await releaseVolumeLimit(parent.userId, sending, bytes);
+    else await releaseVolumeLimit(parent.userId, portalIntakeVolume(0, 0), bytes);
+  } else if (transfer.portalId) {
+    // A portal deleted meanwhile has nobody left to refund.
+    const portal = await getPortal(transfer.portalId);
+    if (portal) await releaseVolumeLimit(portal.ownerId, portalIntakeVolume(0, 0), bytes);
+  } else {
+    await releaseAuthedOrIpVolumeLimit(transfer.userId === null ? undefined : callerId, ipContext, sending, bytes);
+  }
 }
 
 function decodeBase64Url(input: string): Uint8Array | null {
@@ -517,31 +540,7 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
     // would otherwise each refund it and drive the counter below what was
     // really uploaded.
     if (await deleteFileById(file.id)) {
-      if (transfer.parentId) {
-        const parent = await getTransferById(transfer.parentId);
-        if (parent?.userId && transfer.addedByOwner) {
-          const own = { ...rateLimiters.monthlyUploadVolume, maxBytes: 0, increment: 0 };
-          await releaseAuthedOrIpVolumeLimit(parent.userId, ipContext, own, file.size);
-        } else if (parent?.userId) {
-          await releaseVolumeLimit(parent.userId, portalIntakeVolume(0, 0), file.size);
-        }
-      } else if (transfer.portalId) {
-        // A portal deleted meanwhile has nobody left to refund.
-        const portal = await getPortal(transfer.portalId);
-        if (portal) await releaseVolumeLimit(portal.ownerId, portalIntakeVolume(0, 0), file.size);
-      } else {
-        const volumeConfig = {
-          ...rateLimiters.monthlyUploadVolume,
-          maxBytes: 0, // unused on release
-          increment: 0,
-        };
-        await releaseAuthedOrIpVolumeLimit(
-          transfer.userId === null ? undefined : me?.id,
-          ipContext,
-          volumeConfig,
-          file.size,
-        );
-      }
+      await refundVolume(transfer, file.size, me?.id, ipContext);
     }
 
     set.status = 204;
@@ -667,7 +666,7 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
   })
 
   // Abort an in-progress transfer — deletes any already-uploaded files from R2
-  .post('/abort', async ({ body, me, set }) => {
+  .post('/abort', async ({ body, ipContext, me, set }) => {
     const { transferId } = body;
 
     if (!isValidNanoId(transferId)) {
@@ -693,10 +692,12 @@ export const uploadRoutes = new Elysia({ prefix: '/api/upload' })
       return { error: 'Transfer is already completed' };
     }
 
-    if (!(await abortTransfer(transferId))) {
+    const removedBytes = await abortTransfer(transferId);
+    if (removedBytes === null) {
       set.status = 502;
       return { error: 'Could not remove the upload. It will be cleaned up automatically.' };
     }
+    await refundVolume(transfer, removedBytes, me?.id, ipContext);
     return { success: true };
   }, {
     body: t.Object({

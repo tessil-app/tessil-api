@@ -1,8 +1,8 @@
 import { purgeDeadDevices } from "./device.service";
 import { lt, or, and, isNotNull } from 'drizzle-orm';
-import { getExpiredTransfers, getAbandonedTransfers, getSoftDeletedTransfers, deleteExpiredTransfer, abortTransfer, markOrphanedDepositsDeleted, purgeOwnerDeletedTransfer } from './file.service';
+import { getExpiredTransfers, getAbandonedTransfers, getSoftDeletedTransfers, deleteExpiredTransfer, abortTransfer, markOrphanedAdditionsDeleted, markOrphanedDepositsDeleted, purgeOwnerDeletedTransfer } from './file.service';
 import { db } from '../db';
-import { authEvents, billingEvents, magicLinkTokens, sessions } from '../db/schema';
+import { authEvents, billingEvents, magicLinkTokens, sessions, webauthnChallenges } from '../db/schema';
 import { rotateSalts } from './saltService';
 
 export async function cleanupExpiredTransfers(): Promise<number> {
@@ -26,7 +26,7 @@ export async function cleanupAbandonedTransfers(): Promise<number> {
 
   for (const transfer of abandoned) {
     try {
-      if (await abortTransfer(transfer.id)) count++;
+      if ((await abortTransfer(transfer.id)) !== null) count++;
     } catch (error) {
       console.error(`[cleanup] Failed to delete abandoned transfer ${transfer.id}:`, error);
     }
@@ -39,6 +39,7 @@ export async function cleanupAbandonedTransfers(): Promise<number> {
 // expired-deletion path: removes R2 objects and hard-deletes the row.
 export async function cleanupSoftDeletedTransfers(): Promise<number> {
   await markOrphanedDepositsDeleted();
+  await markOrphanedAdditionsDeleted();
   // Access keys nobody approved, and ones long stopped.
   await purgeDeadDevices().catch((err) => console.error("[cleanup] access keys:", err));
   const rows = await getSoftDeletedTransfers();
@@ -91,6 +92,9 @@ export async function cleanupAuthArtefacts(): Promise<{ tokens: number; sessions
       ),
     )
     .returning({ id: sessions.id });
+
+  // Passkey challenges live for minutes and are used once.
+  await db.delete(webauthnChallenges).where(lt(webauthnChallenges.expiresAt, tokenCutoff));
 
   // Auth events: 30-day retention.
   const eventCutoff = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);

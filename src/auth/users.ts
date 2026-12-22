@@ -3,13 +3,14 @@
 // Also implements the GDPR account erasure (Article 17) and account
 // export (Article 20) flows for the authenticated user.
 
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, or } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import { db } from "../db";
 import {
   authEvents,
   files,
   magicLinkTokens,
+  portalInvites,
   sessions,
   subscriptions,
   transfers,
@@ -17,7 +18,7 @@ import {
   type User,
 } from "../db/schema";
 import { normaliseEmail } from "./tokens";
-import { purgeOwnerDeletedTransfer, softDeleteDepositsOf } from "../services/file.service";
+import { purgeOwnerDeletedTransfer, softDeleteAdditions, softDeleteDepositsOf } from "../services/file.service";
 import { listOwnedPortalIds } from "../services/portal.service";
 import { getActiveSalt } from "../services/saltService";
 import type { IpContext } from "../utils/ipContext";
@@ -95,9 +96,15 @@ export async function eraseAccount({
   }
 
   // Step 2: purge every owned transfer, soft-deleted ones included.
+  // Added files are transfers of their own without an owner, so they are
+  // found through the transfer they belong to.
   const owned = await db.select().from(transfers).where(eq(transfers.userId, user.id));
+  const ownedIds = owned.map((t) => t.id);
+  const added = ownedIds.length
+    ? await db.select().from(transfers).where(inArray(transfers.parentId, ownedIds))
+    : [];
 
-  for (const transfer of owned) {
+  for (const transfer of [...added, ...owned]) {
     try {
       await purgeOwnerDeletedTransfer(transfer);
     } catch (err) {
@@ -110,6 +117,8 @@ export async function eraseAccount({
     // Deposits in the user's portals have no owner of their own. Mark them
     // deleted before the portals cascade away, so the sweep clears storage.
     await softDeleteDepositsOf(await listOwnedPortalIds(user.id), tx);
+
+    await softDeleteAdditions(ownedIds, tx);
 
     // Step 3: a transfer whose storage could not be cleared survives
     // step 2. Detach it from the user and strip what the user wrote,
@@ -133,11 +142,13 @@ export async function eraseAccount({
     // Step 5: hard-delete all sessions for the user.
     await tx.delete(sessions).where(eq(sessions.userId, user.id));
 
-    // Step 6: scrub email column on historical auth_events rows for this user.
+    // Step 6: scrub email column on historical auth_events rows for this
+    // user. A requested sign-in link is logged without a user ID.
     await tx
       .update(authEvents)
       .set({ email: null })
-      .where(eq(authEvents.userId, user.id));
+      .where(or(eq(authEvents.userId, user.id), eq(authEvents.email, user.email)));
+    await tx.delete(portalInvites).where(eq(portalInvites.email, user.email));
 
     // Step 7: write account_deleted audit row inside the same
     // transaction. No raw IP — only country/ASN and an HMAC

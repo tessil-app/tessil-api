@@ -43,6 +43,9 @@ function ipContextFor(
     hmac(secret: BinaryLike): Buffer {
       return createHmac("sha256", secret).update(rawIp).digest();
     },
+    networkHmac(secret: BinaryLike): Buffer {
+      return createHmac("sha256", secret).update(rawIp).digest();
+    },
   };
 }
 
